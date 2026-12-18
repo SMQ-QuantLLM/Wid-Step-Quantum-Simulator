@@ -1,0 +1,786 @@
+"""Wid desktop circuit tester. Run with python -m Wid or python Wid/gui.py."""
+
+import multiprocessing as mp
+from pathlib import Path
+import re
+import sys
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "Wid"
+
+try:
+    from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+    from ._runner import serve, vault_readout
+    from .quantum import (WID_LEADERS, NetworkState, WidResult, phase_oracle, read_integer,
+                          read_run, read_slots, select_amplitudes)
+    from .quantum.wid_precision import wide
+except ImportError as exc:
+    raise SystemExit(f"{exc}\nInstall the GUI dependencies with python -m pip install './Wid[gui]'") from exc
+
+
+BELL = """OPENQASM 2.0;
+include "qelib1.inc";
+
+qreg q[2];
+creg c[2];
+
+// Prepare a Bell pair
+h q[0];
+cx q[0], q[1];
+
+measure q -> c;
+"""
+EXAMPLES = {
+    "Bell pair": BELL,
+    "Three-qubit GHZ": """OPENQASM 2.0;
+include "qelib1.inc";
+qreg q[3];
+
+h q[0];
+cx q[0], q[1];
+cx q[1], q[2];
+""",
+    "Phase interference": """OPENQASM 2.0;
+include "qelib1.inc";
+qreg q[2];
+
+h q[0];
+t q[0];
+h q[0];
+cx q[0], q[1];
+""",
+    "Repeated ladder (QASM 3)": """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[9] q;
+
+h q[0];
+for int k in [1:1000000000001] {
+    for int j in [0:7] {
+        cx q[j], q[j+1];
+    }
+}
+""",
+}
+
+
+STYLE = """
+QWidget { color: #203342; font-size: 14px; }
+QMainWindow, QWidget#body { background: #eff4f5; }
+QFrame#card { background: #ffffff; border: 1px solid #dbe4e7; border-radius: 10px; }
+QLabel#title { font-size: 26px; font-weight: bold; color: #006e63; }
+QLabel#heading { font-size: 17px; font-weight: bold; }
+QLabel#hint, QCheckBox { color: #526675; font-size: 13px; }
+QLabel#error { color: #ad3428; padding: 8px; background: #fff1ed; border-radius: 5px; }
+QPushButton, QLineEdit {
+    background: white; border: 1px solid #cbd9dd; border-radius: 6px; padding: 7px 10px;
+}
+QPushButton:hover { border-color: #22877e; background: #e8f7f4; }
+QPushButton:pressed { background: #d3ece8; }
+QPushButton:disabled { color: #899aa3; background: #f5f8f9; }
+QPushButton#run { color: white; background: #00786b; padding: 10px 22px; border: none; font-weight: bold; }
+QPushButton#run:hover { background: #006357; }
+QPushButton#run:checked { background: #a73b2f; }
+QPushButton::menu-indicator { subcontrol-position: right center; right: 6px; }
+QComboBox, QSpinBox { min-height: 32px; }
+QLineEdit:focus { border-color: #00786b; }
+QPlainTextEdit { color: #e2edf7; background: #132739; border: none; border-radius: 7px;
+                 font-size: 15px; selection-background-color: #36576e; }
+QTableView { border: none; background: #ffffff; alternate-background-color: #f6f9fa;
+             selection-background-color: #d2f0ed; selection-color: #12333b; }
+QHeaderView::section { padding: 9px 5px; background: #eef4f6; color: #435967;
+                       border: none; font-weight: bold; font-size: 13px; }
+QSplitter::handle { background: transparent; }
+QMenu, QComboBox QAbstractItemView { background: white; selection-background-color: #d2f0ed;
+                                    selection-color: #203342; }
+QMenu::item { padding: 8px 20px; }
+QMenu::item:selected { background: #d2f0ed; }
+"""
+
+
+class QasmColors(G.QSyntaxHighlighter):
+    tokens = re.compile(r'(?P<comment>//.*)|(?P<string>"[^"]*")|'
+                        r'(?P<keyword>\b(?:OPENQASM|include|qreg|creg|qubit|bit|gate|for|in|int|measure)\b)|'
+                        r'(?P<number>\b(?:\d+(?:\.\d+)?|pi)\b)')
+    colors = dict(comment="#93afc3", string="#ffe1a5", keyword="#66e0c7", number="#ffbe94")
+
+    def highlightBlock(self, text):
+        if self.document().blockCount() > 20000 or text[:2].lower() == "0x":
+            return
+        for match in self.tokens.finditer(text):
+            self.setFormat(match.start(), len(match[0]), G.QColor(self.colors[match.lastgroup]))
+
+
+def _number(value):
+    return format(value, ".7g") if isinstance(value, (int, float)) else wide.nstr(value, 7)
+
+
+def _quantity(count, noun):
+    return f"{count:,} {noun}" + ("s" if count != 1 else "")
+
+
+def _amplitude(value):
+    if not value.imag or abs(value.imag) < abs(value.real) * 1e-14:
+        return _number(value.real)
+    if not value.real:
+        return _number(value.imag) + "i"
+    sign = " + " if value.imag > 0 else " − "
+    return _number(value.real) + sign + _number(abs(value.imag)) + "i"
+
+
+class Results(C.QAbstractTableModel):
+    """Render only visible rows, retaining even sampled words outside the ranking."""
+
+    columns = ("State", "Probability", "Amplitude", "Count")
+
+    def __init__(self, result, parent):
+        super().__init__(parent)
+        self.values = dict([result.overlap]) if result.overlap else result.amplitudes
+        self.counts = result.counts
+        self.words = list(self.values) + [w for w in self.counts if w not in self.values]
+
+    def rowCount(self, parent=C.QModelIndex()):
+        return len(self.words)
+
+    def columnCount(self, parent=C.QModelIndex()):
+        return 4 if self.counts else 3
+
+    def headerData(self, section, orientation, role):
+        if role == C.Qt.DisplayRole and orientation == C.Qt.Horizontal:
+            return self.columns[section]
+
+    def data(self, index, role):
+        if not index.isValid():
+            return
+        word = self.words[index.row()]
+        amp = self.values.get(word)
+        col = index.column()
+        if role == C.Qt.TextAlignmentRole:
+            return C.Qt.AlignCenter
+        if role == C.Qt.ToolTipRole:
+            if col == 0:
+                return word
+            if col in (1, 2):
+                return str(amp) if amp is not None else "Outside the amplitude ranking"
+        if role == C.Qt.UserRole and col == 1 and amp is not None:
+            return float(abs(amp)**2)
+        if role == C.Qt.DisplayRole:
+            if col == 0:
+                return word
+            if col == 3:
+                return f"{self.counts.get(word, 0):,}"
+            if amp is None:
+                return "—"
+            if col == 1:
+                percent = abs(amp)**2 * 100
+                return (_number(percent) if 0 < percent < .01 else f"{float(percent):.2f}") + "%"
+            return _amplitude(amp)
+
+
+class ProbabilityBar(W.QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        probability = index.data(C.Qt.UserRole)
+        if probability is not None:
+            rect = option.rect.adjusted(12, 0, -12, -4)
+            rect.setTop(rect.bottom() - 2)
+            painter.fillRect(rect, G.QColor("#dcebe8"))
+            rect.setWidth(round(rect.width() * min(1., probability)))
+            painter.fillRect(rect, G.QColor("#008777"))
+
+
+def label(text, style="hint"):
+    widget = W.QLabel(text)
+    widget.setObjectName(style)
+    widget.setTextFormat(C.Qt.PlainText)
+    return widget
+
+
+def button(text, action, shortcut=None):
+    widget = W.QPushButton(text)
+    widget.clicked.connect(action)
+    if shortcut:
+        widget.setShortcut(shortcut)
+        widget.setToolTip(shortcut)
+    return widget
+
+
+def panel():
+    card = W.QFrame()
+    card.setObjectName("card")
+    layout = W.QVBoxLayout(card)
+    layout.setContentsMargins(18, 16, 18, 16)
+    layout.setSpacing(12)
+    return card, layout
+
+
+class CircuitWindow(W.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Wid · Circuit tester")
+        self.resize(1120, 700)
+        self.setMinimumSize(860, 550)
+        self.setStyleSheet(STYLE)
+        self.job = None
+        self.worker = None
+        self.last_run = None
+        self.last_vault = None
+        self.timer = C.QTimer(self, interval=10)
+        self.timer.timeout.connect(self.poll)
+        self.elapsed = C.QElapsedTimer()
+
+        body = W.QWidget(objectName="body")
+        self.setCentralWidget(body)
+        layout = W.QVBoxLayout(body)
+        layout.setContentsMargins(20, 16, 20, 14)
+        layout.setSpacing(14)
+        header = W.QHBoxLayout()
+        header.setSpacing(10)
+        header.addWidget(label("Wid", "title"))
+        header.addWidget(label("Circuit tester", "heading"))
+        header.addStretch()
+        self.open_button = button("Open file…", self.open_file, "Ctrl+O")
+        header.addWidget(self.open_button)
+        header.addWidget(button("Save as…", self.save_file, "Ctrl+S"))
+        self.step_button = button("Wid Step", lambda: self.toggle_run(clock_action="step"), "F10")
+        self.step_button.setToolTip("Advance one OpenQASM operation and inspect its state (F10).")
+        header.addWidget(self.step_button)
+        self.vault_button = button("Wid vault", lambda: self.toggle_run(clock_action="vault"), "Shift+F10")
+        self.vault_button.setToolTip("Jump to the end and save up to 16 amplitudes (Shift+F10).")
+        header.addWidget(self.vault_button)
+        self.jump_button = button("Jump", lambda: self.toggle_run(jump=True), "Ctrl+J")
+        self.jump_button.setToolTip("Read amplitudes without sampling. Wide grids use fixed output positions (Ctrl+J).")
+        header.addWidget(self.jump_button)
+        self.run_button = button("Run circuit", self.toggle_run, "Ctrl+Return")
+        self.run_button.setObjectName("run")
+        self.run_button.setCheckable(True)
+        W.QShortcut(G.QKeySequence("Ctrl+Enter"), self, self.run_button.click)
+        header.addWidget(self.run_button)
+        layout.addLayout(header)
+
+        split = W.QSplitter()
+        split.setHandleWidth(14)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.input_panel())
+        split.addWidget(self.output_panel())
+        split.setSizes([455, 610])
+        layout.addWidget(split, 1)
+        footer = W.QHBoxLayout()
+        self.status = label("Ready")
+        footer.addWidget(self.status)
+        footer.addStretch()
+        footer.addWidget(label("Ctrl + J for amplitudes     Ctrl + Enter to run"))
+        layout.addLayout(footer)
+        self.mode.currentIndexChanged.connect(self.change_mode)
+        self.editor.textChanged.connect(self.reset)
+        self.words.textChanged.connect(self.reset)
+        self.trace.toggled.connect(self.reset)
+        for field in (self.shots, self.seed, self.top):
+            field.valueChanged.connect(self.reset)
+        self.editor.setPlainText(BELL)
+
+    def input_panel(self):
+        card, layout = panel()
+        row = W.QHBoxLayout()
+        row.addWidget(label("OpenQASM", "heading"))
+        row.addStretch()
+        self.examples = W.QPushButton("Examples    ")
+        menu = W.QMenu(self.examples)
+        for title, code in EXAMPLES.items():
+            menu.addAction(title, lambda checked=False, text=code: self.replace_source(text))
+        menu.addSeparator()
+        menu.addAction("Build phase oracle…", self.build_oracle)
+        self.examples.setMenu(menu)
+        row.addWidget(self.examples)
+        layout.addLayout(row)
+        self.editor = W.QPlainTextEdit()
+        self.editor.setPlaceholderText("Paste OpenQASM or a saved 0x record")
+        font = G.QFont("monospace")
+        font.setStyleHint(G.QFont.Monospace)
+        self.editor.setFont(font)
+        self.editor.setLineWrapMode(W.QPlainTextEdit.NoWrap)
+        self.editor.document().setDocumentMargin(14)
+        self.colors = QasmColors(self.editor.document())
+        layout.addWidget(self.editor, 1)
+
+        self.settings = W.QWidget()
+        grid = W.QGridLayout(self.settings)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.mode = W.QComboBox()
+        self.mode.addItems(["Shots and amplitudes", "Top states only", "Selected amplitudes"])
+        grid.addWidget(self.mode, 0, 0, 1, 3)
+        self.fields = W.QWidget()
+        fields = W.QGridLayout(self.fields)
+        fields.setContentsMargins(0, 6, 0, 0)
+        self.shots, self.seed, self.top = W.QSpinBox(), W.QSpinBox(), W.QSpinBox()
+        self.shots.setRange(1, 1_000_000)
+        self.seed.setRange(-2**31, 2**31 - 1)
+        self.top.setRange(1, WID_LEADERS)
+        self.shots_label = label("Shots")
+        for i, (caption, widget, value) in enumerate([
+                (self.shots_label, self.shots, 1024), (label("Seed"), self.seed, 42),
+                (label("Amplitudes"), self.top, WID_LEADERS)]):
+            widget.setValue(value)
+            widget.setMinimumWidth(72)
+            widget.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
+            fields.setColumnStretch(i, 1)
+            fields.addWidget(caption, 0, i)
+            fields.addWidget(widget, 1, i)
+        self.words = W.QLineEdit()
+        self.words.setPlaceholderText("Full bitstrings, e.g. 00, 11")
+        self.words.hide()
+        grid.addWidget(self.fields, 1, 0, 1, 3)
+        grid.addWidget(self.words, 2, 0, 1, 3)
+        self.trace = W.QCheckBox("Trace integer positions on Jump")
+        self.trace.setToolTip("Inspect gate steps as the oracle runs. The table shows full-circuit outputs only.")
+        grid.addWidget(self.trace, 3, 0, 1, 3)
+        layout.addWidget(self.settings)
+        return card
+
+    def output_panel(self):
+        card, layout = panel()
+        heading = W.QHBoxLayout()
+        heading.addWidget(label("Results", "heading"))
+        heading.addStretch()
+        heading.addWidget(label("q[0] first"))
+        self.copy_slots = button("Copy slots", lambda: self.copy(
+            self.position if self.position is not None else self.live.register, "Oracle integer"))
+        self.copy_slots.setToolTip("Copy the live integer. Paste it and use Jump to read its amplitudes.")
+        heading.addWidget(self.copy_slots)
+        layout.addLayout(heading)
+        self.summary = label("")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.activity = label("")
+        self.activity.setWordWrap(True)
+        layout.addWidget(self.activity)
+        self.workspace_note = label("")
+        self.workspace_note.setWordWrap(True)
+        self.workspace_note.setStyleSheet("color: #934800")
+        layout.addWidget(self.workspace_note)
+        self.error = label("", "error")
+        self.error.setWordWrap(True)
+        self.error.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        layout.addWidget(self.error)
+        self.table = W.QTableView()
+        self.table.setAlternatingRowColors(True)
+        self.table.setTextElideMode(C.Qt.ElideMiddle)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(W.QTableView.SelectRows)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(43)
+        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
+        self.table.setItemDelegateForColumn(1, ProbabilityBar(self.table))
+        layout.addWidget(self.table, 1)
+        self.address_label = label("")
+        layout.addWidget(self.address_label)
+        row = W.QHBoxLayout()
+        self.copy_address = button("Copy address", lambda: self.copy(self.address, "Address"))
+        self.copy_amps = button("Copy amplitudes", self.copy_amplitudes)
+        self.copy_record = button("Copy record", lambda: self.copy(self.record or self.preview, "Record"))
+        self.copy_record.setToolTip("Paste this hexadecimal record into the editor to replay it.")
+        row.addWidget(self.copy_amps)
+        row.addWidget(self.copy_record)
+        row.addWidget(self.copy_address)
+        row.addStretch()
+        layout.addLayout(row)
+        return card
+
+    def replace_source(self, text):
+        # Replace as one undoable edit so loading an example preserves drafts.
+        self.editor.selectAll()
+        self.editor.insertPlainText(text)
+        self.editor.moveCursor(G.QTextCursor.Start)
+        self.editor.setFocus()
+
+    def build_oracle(self):
+        text, ok = W.QInputDialog.getText(self, "Phase oracle", "Marked states, separated by commas", text="10")
+        if ok:
+            words = text.replace(",", " ").split()
+            try:
+                self.replace_source(phase_oracle(len(words[0]) if words else 0, words))
+            except ValueError as exc:
+                W.QMessageBox.warning(self, "Invalid marked states", str(exc))
+
+    def open_file(self):
+        path, _ = W.QFileDialog.getOpenFileName(self, "Open circuit", "", "OpenQASM (*.qasm *.qasm2 *.qasm3 *.txt);;All files (*)")
+        if path:
+            try:
+                self.replace_source(Path(path).read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError) as exc:
+                W.QMessageBox.warning(self, "Could not open file", str(exc))
+
+    def save_file(self):
+        path, _ = W.QFileDialog.getSaveFileName(self, "Save circuit", "circuit.qasm", "OpenQASM (*.qasm);;All files (*)")
+        if path:
+            try:
+                Path(path).write_text(self.editor.toPlainText(), encoding="utf-8")
+                self.status.setText("Saved " + Path(path).name)
+            except OSError as exc:
+                W.QMessageBox.warning(self, "Could not save file", str(exc))
+
+    def copy(self, value, name):
+        W.QApplication.clipboard().setText(hex(value))
+        self.status.setText(name + " copied")
+
+    def copy_amplitudes(self):
+        values = self.table.model().values
+        W.QApplication.clipboard().setText("\n".join(f"{word}\t{amp}" for word, amp in values.items()))
+        self.status.setText("Amplitudes copied")
+
+    def change_mode(self, mode):
+        self.fields.setVisible(mode != 2)
+        self.words.setVisible(mode == 2)
+        self.shots_label.setText("Draws" if mode == 1 else "Shots")
+        self.reset()
+
+    def enable_clock(self):
+        prefix = self.editor.document().firstBlock().text().lstrip()[:10].lower()
+        self.step_button.setEnabled(not prefix.startswith("0x"))
+        self.vault_button.setEnabled(not prefix.startswith("0x") or
+                                     prefix in ("0x57494404", "0x5749440c", "0x5749440e", "0x5749440f"))
+
+    def reset(self):
+        self.manual_step = 0
+        self.enable_clock()
+        self.address = self.record = self.live = self.position = self.preview = None
+        self.activity.hide()
+        self.workspace_note.hide()
+        self.input_progress = ""
+        self.copy_record.setText("Copy record")
+        self.copy_slots.setText("Copy slots")
+        self.copy_slots.setEnabled(False)
+        self.copy_address.setEnabled(False)
+        self.copy_record.setEnabled(False)
+        self.copy_amps.setEnabled(False)
+        self.address_label.setText("Jump address will appear here")
+        self.summary.setText("Jump returns amplitudes without sampling. Run circuit uses the selected output mode.")
+        self.error.hide()
+        self.status.setText("Ready")
+        self.show_results(None)
+
+    def show_results(self, result):
+        old = self.table.model()
+        model = Results(result, self.table) if result is not None else None
+        self.table.setModel(model)
+        if old is not None:
+            old.deleteLater()
+        if model is None:
+            return
+        width = len(model.words[0])
+        details = [_quantity(width, "qubit")]
+        if result.overlap:
+            details.append("Overlap only")
+        elif result.shots:
+            details.extend([_quantity(len(result.shots), "shot"),
+                            _quantity(len(result.counts), "observed state")])
+            if len(model.words) > len(model.values):
+                details.append("— outside ranking")
+        else:
+            details.append(_quantity(len(model.values), "amplitude"))
+        if result.projected:
+            details.append("Estimated")
+        if self.job and self.job[2]:
+            details.insert(0, "Jump")
+            if self.live is not None:
+                derived = self.live.derived | (model.values.keys() - self.live.amplitudes.keys())
+                count = len(derived.intersection(model.values))
+                if count:
+                    details.append(f"{count:,} derived from slots")
+            if self.position is not None and self.position != self.record:
+                state = read_integer(self.position)
+                if isinstance(state, NetworkState) and not self.job[1]["bitstrings"]:
+                    details.append(f"Fixed positions 0–{len(model.values)-1}")
+                details.append(f"Integer step {state.step:,}")
+        self.summary.setText("  ·  ".join(details))
+
+    def start_worker(self):
+        ctx = mp.get_context("spawn")
+        self.pipe, child = ctx.Pipe()
+        self.worker = ctx.Process(target=serve, args=(child,), daemon=True)
+        try:
+            self.worker.start()
+        finally:
+            child.close()
+
+    def stop_worker(self):
+        if self.worker is None:
+            return
+        self.pipe.close()
+        if self.worker.is_alive():
+            self.worker.terminate()
+        if self.worker.pid is not None:
+            self.worker.join()
+        self.worker.close()
+        self.worker = None
+
+    def toggle_run(self, *, jump=False, clock_action=None):
+        if self.job is not None:
+            self.stop_worker()
+            self.finish("Stopped")
+            return
+        previous = self.manual_step
+        self.reset()
+        mode = self.mode.currentIndex()
+        options = dict(top=self.top.value(), top_only=jump or bool(clock_action) or mode == 1,
+                       bitstrings=self.words.text() if mode == 2 else None)
+        if not jump and not clock_action:
+            options.update(shots=self.shots.value(), seed=self.seed.value())
+        self.job = self.editor.toPlainText(), options, jump, jump and self.trace.isChecked()
+        source = self.job[0]
+        saved = source.lstrip()[:2].lower() == "0x"
+        if clock_action == "vault" or (jump and saved):
+            raw = None
+            cached = self.last_vault
+            if saved:
+                try:
+                    raw = int(source, 16)
+                except ValueError:
+                    self.finish("Invalid integer", "Expected a hexadecimal Wid integer.")
+                    return
+            elif (cached is not None and source == cached[0] and options["bitstrings"] == cached[1]
+                  and options["top"] <= cached[2]):
+                raw = cached[3]
+            if raw:
+                try:
+                    words = options["bitstrings"]
+                    stored = vault_readout(raw, WID_LEADERS if words else options["top"])
+                    if stored is not None:
+                        record, coordinate, tick = stored
+                        if not saved:
+                            coordinate, tick = cached[4:]
+                        elif words:
+                            record = select_amplitudes(raw, words)
+                        self.show_clock(raw, record, True, coordinate, tick)
+                        return
+                except ValueError as exc:
+                    self.finish("Invalid integer", str(exc))
+                    return
+        if saved and clock_action == "vault":
+            # Explicit word queries can refer to positions outside the top 16.
+            self.job = source, options, True, False
+            clock_action = None
+        if clock_action:
+            self.job += (clock_action, previous)
+        if self.last_run is not None and self.job == self.last_run[0]:
+            _, self.record, address, self.live, self.position = self.last_run
+            self.copy_slots.setEnabled(self.live is not None or self.position is not None)
+            if self.position is not None:
+                self.copy_slots.setText("Copy integer")
+            if address is not None:
+                self.show_address(address)
+            self.complete("Replayed last result")
+            return
+        self.elapsed.start()
+        try:
+            if self.worker is None or not self.worker.is_alive():
+                self.stop_worker()
+                self.start_worker()
+            self.pipe.send(self.job)
+        except OSError as exc:
+            self.stop_worker()
+            self.finish("Could not start", str(exc))
+            return
+        self.editor.setReadOnly(True)
+        self.settings.setEnabled(False)
+        self.open_button.setEnabled(False)
+        self.examples.setEnabled(False)
+        self.step_button.setEnabled(False)
+        self.vault_button.setEnabled(False)
+        self.jump_button.setEnabled(False)
+        self.run_button.setChecked(True)
+        self.run_button.setText("Stop")
+        self.summary.setText("Wid vault  ·  Advancing to the final gate…" if clock_action == "vault" else
+                             "Advancing the circuit clock…" if clock_action else
+                             "Reading oracle inputs…" if jump else "Evaluating circuit…")
+        self.timer.start()
+
+    def show_address(self, value):
+        self.address = value
+        self.copy_address.setEnabled(True)
+        digits = hex(value)
+        self.address_label.setText(f"Jump address   {digits[:12]}…{digits[-10:]}")
+
+    def show_clock(self, raw, record, finished, coordinate, tick):
+        self.position = raw
+        self.manual_step = 0 if finished else tick
+        self.address = coordinate
+        self.copy_address.setEnabled(coordinate is not None)
+        self.address_label.setText(f"Wid clock   0x{coordinate:016x}" if coordinate is not None
+                                   else "Replayed saved amplitudes")
+        self.copy_slots.setEnabled(True)
+        self.copy_slots.setText("Copy integer" if finished else "Copy step")
+        self.copy_amps.setEnabled(True)
+        result = read_run(record)
+        if finished:
+            self.record = record
+        self.show_results(result)
+        if finished:
+            self.copy_record.setEnabled(True)
+        label = "Final amplitudes" if finished else "Intermediate amplitudes"
+        if finished and result.requested and not self.job[1]["bitstrings"]:
+            label = "Final amplitudes  ·  Selected positions"
+        if tick is not None:
+            label += f"  ·  After {_quantity(tick, 'gate')}"
+        self.summary.setText(label)
+        self.finish("Circuit complete  ·  Wid Step restarts" if finished else
+                    "Paused  ·  Wid Step advances one gate")
+
+    def poll(self):
+        self.status.setText(f"Running  ·  {self.elapsed.elapsed()/1000:.1f} s")
+        while self.pipe.poll():
+            try:
+                kind, value = self.pipe.recv()
+            except (EOFError, OSError):
+                self.stop_worker()
+                self.finish("Run failed", "The worker exited before returning a record.")
+                return
+            if kind == "address":
+                self.show_address(value)
+            elif kind == "vault":
+                self.activity.setText(f"Wid vault  ·  Clock at gate {value:,}  ·  Resolving output slots…")
+                self.activity.show()
+            elif kind == "manual":
+                raw, record, finished, coordinate, tick = value
+                if finished and raw == record:
+                    options = self.job[1]
+                    self.last_vault = self.job[0], options["bitstrings"], options["top"], raw, coordinate, tick
+                self.show_clock(raw, record, finished, coordinate, tick)
+                return
+            elif kind == "gates":
+                if self.table.model() is None:
+                    self.summary.setText(f"Reading gates  ·  {value:,} processed")
+            elif kind == "planning":
+                inputs, count = value
+                self.summary.setText(f"Checking {count:,} output positions  ·  "
+                                     f"First position needs {_quantity(inputs, 'input')}")
+            elif kind == "narrow":
+                current, limit = value
+                self.input_progress = f"Input {current:,} of {limit:,}  ·  "
+            elif kind == "dependency_step":
+                done, length, budget, coordinate = value
+                self.activity.setText(f"{self.input_progress}Wid Step  ·  {done:,} of {length:,} gates"
+                                      f"  ·  Clock 0x{coordinate:016x}"
+                                      f"  ·  {budget / (1 << 20):,.1f} MiB available")
+                self.activity.show()
+            elif kind == "predecessors":
+                done, length, inputs, budget = value
+                if inputs > 1:
+                    self.input_progress = ""
+                self.activity.setText(f"{self.input_progress}Reading {_quantity(inputs, 'predecessor')}"
+                                      f"  ·  {done:,} of {length:,} gates"
+                                      f"  ·  {budget / (1 << 20):,.1f} MiB available")
+                self.activity.show()
+            elif kind == "inverse":
+                current, limit, inputs, tick = value
+                self.input_progress = ""
+                self.activity.setText(f"Wid Step  ·  Output {current:,} of {limit:,}"
+                                      f"  ·  {_quantity(inputs, 'input')}  ·  Gate {tick+1:,}")
+                self.activity.show()
+            elif kind == "workspace":
+                self.workspace_note.setText(f"Early read exceeded its workspace. {value}")
+                self.workspace_note.show()
+            elif kind == "pending":
+                filled, count, total = value
+                self.activity.setText(f"Forward calculation  ·  {count-filled:,} unresolved outputs"
+                                      f"  ·  {total:,} gates")
+                self.activity.show()
+            elif kind == "step":
+                step, snapshot, total = value
+                gates = f"{step:,} of {total:,}" if total else f"{step:,}"
+                self.activity.setText(f"Forward calculation  ·  Oracle step {gates}")
+                self.activity.show()
+                if snapshot is not None:
+                    self.position = snapshot
+                    self.copy_slots.setEnabled(True)
+                    self.copy_slots.setText("Copy step")
+            elif kind == "preview":
+                self.preview = value
+                result = read_run(value)
+                self.show_results(result)
+                self.copy_amps.setEnabled(True)
+                self.copy_record.setText("Copy preview")
+                self.copy_record.setEnabled(True)
+                count = len(result.amplitudes)
+                label = "Selected outputs" if self.job[1]["bitstrings"] else "Fixed output positions"
+                self.summary.setText(f"Early read  ·  {label}  ·  {_quantity(count, 'full-circuit amplitude')}")
+                return
+            elif kind == "position":
+                self.position = value
+                state = read_integer(value)
+                self.copy_slots.setEnabled(True)
+                self.copy_slots.setText("Copy integer")
+                if self.table.model() is None:
+                    self.summary.setText(f"Reading output positions  ·  {state.step:,} gates")
+            elif kind in ("slots", "slot_source"):
+                self.live = read_slots(value)
+                self.copy_slots.setEnabled(True)
+                if kind == "slot_source":
+                    continue
+                amps = self.live.amplitudes
+                self.show_results(WidResult("", 0, self.live.capacity, (), {}, amps))
+                self.copy_amps.setEnabled(True)
+                self.summary.setText(f"Full-circuit amplitudes  ·  {len(amps):,} of {self.live.capacity:,} slots filled"
+                                     f"  ·  {len(self.live.derived):,} derived")
+            elif kind == "error":
+                self.finish("Run failed", value)
+                return
+            elif kind == "done":
+                self.record = value
+                self.last_run = self.job, value, self.address, self.live, self.position
+                self.complete(f"Complete  ·  {self.elapsed.elapsed()/1000:.3f} s")
+                return
+
+    def complete(self, status):
+        self.show_results(read_run(self.record))
+        self.preview = None
+        self.copy_record.setText("Copy record")
+        self.copy_record.setEnabled(True)
+        self.copy_amps.setEnabled(True)
+        if self.address is None:
+            self.address_label.setText("Replayed saved record")
+        self.finish(status)
+
+    def finish(self, status, error=None):
+        self.timer.stop()
+        self.activity.hide()
+        if self.record is not None:
+            self.workspace_note.hide()
+        self.job = None
+        self.editor.setReadOnly(False)
+        self.settings.setEnabled(True)
+        self.open_button.setEnabled(True)
+        self.examples.setEnabled(True)
+        self.enable_clock()
+        self.jump_button.setEnabled(True)
+        self.run_button.setChecked(False)
+        self.run_button.setText("Run circuit")
+        self.status.setText(status)
+        if self.table.model() is None:
+            self.summary.setText("No completed record")
+        elif self.live is not None and self.record is None:
+            self.summary.setText(f"Partial readout  ·  {len(self.live.amplitudes):,} full-circuit amplitudes")
+        if error:
+            self.error.setText(error[:600])
+            self.error.show()
+
+    def closeEvent(self, event):
+        self.stop_worker()
+        if self.job is not None:
+            self.finish("Stopped")
+        super().closeEvent(event)
+
+
+def main():
+    mp.freeze_support()
+    app = W.QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setPalette(app.style().standardPalette())
+    window = CircuitWindow()
+    window.show()
+    window.toggle_run()  # Populate the built-in Bell example with a real run.
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

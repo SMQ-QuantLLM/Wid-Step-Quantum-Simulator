@@ -12,7 +12,7 @@ if __name__ in ("__main__", "__mp_main__") and not __package__:
 try:
     from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
     from ._runner import serve, vault_readout
-    from .quantum import (WID_LEADERS, NetworkState, WidJumpUnavailable, WidResult, encode_run, phase_oracle,
+    from .quantum import (WID_LEADERS, ClockUnitary, NetworkState, WidJumpUnavailable, WidResult, encode_run, phase_oracle,
                           read_integer, read_run, read_slots, read_vault, select_amplitudes)
     from .quantum.wid_precision import wide
     from .quantum.wid_step import Endpoint
@@ -231,7 +231,6 @@ class CircuitWindow(W.QMainWindow):
         self.setStyleSheet(STYLE)
         self.job = None
         self.worker = None
-        self.last_run = None
         self.timer = C.QTimer(self, interval=10)
         self.timer.timeout.connect(self.poll)
         self.elapsed = C.QElapsedTimer()
@@ -255,9 +254,6 @@ class CircuitWindow(W.QMainWindow):
         self.vault_button = button("Wid vault", lambda: self.toggle_run(clock_action="vault"), "Shift+F10")
         self.vault_button.setToolTip("Advance the Wid clock to the final amplitude slots (Shift+F10).")
         header.addWidget(self.vault_button)
-        self.jump_button = button("Jump", lambda: self.toggle_run(jump=True), "Ctrl+J")
-        self.jump_button.setToolTip("Read amplitudes without sampling. Wide grids use fixed output positions (Ctrl+J).")
-        header.addWidget(self.jump_button)
         self.run_button = button("Run circuit", self.toggle_run, "Ctrl+Return")
         self.run_button.setObjectName("run")
         self.run_button.setCheckable(True)
@@ -276,12 +272,11 @@ class CircuitWindow(W.QMainWindow):
         self.status = label("Ready")
         footer.addWidget(self.status)
         footer.addStretch()
-        footer.addWidget(label("Ctrl + J for amplitudes     Ctrl + Enter to run"))
+        footer.addWidget(label("Shift + F10 for Wid vault     Ctrl + Enter to run"))
         layout.addLayout(footer)
         self.mode.currentIndexChanged.connect(self.change_mode)
         self.editor.textChanged.connect(self.reset)
         self.words.textChanged.connect(self.reset)
-        self.trace.toggled.connect(self.reset)
         for field in (self.shots, self.seed, self.top, self.y_bits):
             field.valueChanged.connect(self.reset)
         self.editor.setPlainText(BELL)
@@ -345,14 +340,17 @@ class CircuitWindow(W.QMainWindow):
         fields.addWidget(self.y_bits, 1, 0, 1, 2)
         self.y_label.hide()
         self.y_bits.hide()
+        self.clock_u = W.QCheckBox("Use clock U (×3) after input preparation")
+        self.clock_u.setToolTip("Read the initial single-qubit gates and replace the rest with ×3.")
+        self.clock_u.setChecked(True)
+        self.clock_u.hide()
+        grid.addWidget(self.clock_u, 1, 0, 1, 3)
+        self.clock_u.toggled.connect(lambda: self.change_mode(self.mode.currentIndex()))
         self.words = W.QLineEdit()
         self.words.setPlaceholderText("Full bitstrings, e.g. 00, 11")
         self.words.hide()
-        grid.addWidget(self.fields, 1, 0, 1, 3)
-        grid.addWidget(self.words, 2, 0, 1, 3)
-        self.trace = W.QCheckBox("Trace integer positions on Jump")
-        self.trace.setToolTip("Inspect gate steps as the oracle runs. The table shows full-circuit outputs only.")
-        grid.addWidget(self.trace, 3, 0, 1, 3)
+        grid.addWidget(self.fields, 2, 0, 1, 3)
+        grid.addWidget(self.words, 3, 0, 1, 3)
         layout.addWidget(self.settings)
         return card
 
@@ -364,7 +362,7 @@ class CircuitWindow(W.QMainWindow):
         heading.addWidget(label("q[0] first"))
         self.copy_slots = button("Copy slots", lambda: self.copy(
             self.position if self.position is not None else self.live.register, "Oracle integer"))
-        self.copy_slots.setToolTip("Copy the live integer. Paste it and use Jump to read its amplitudes.")
+        self.copy_slots.setToolTip("Copy the integer. Paste it and use Wid vault to read its amplitude slots.")
         heading.addWidget(self.copy_slots)
         layout.addLayout(heading)
         self.summary = label("")
@@ -455,16 +453,19 @@ class CircuitWindow(W.QMainWindow):
     def change_mode(self, mode):
         self.fields.setVisible(mode != 2)
         self.words.setVisible(mode == 2)
-        for widget in (self.shots_label, self.shots, self.seed_label, self.seed, self.trace):
-            widget.setVisible(mode != 3)
+        for widget in (self.shots_label, self.shots, self.seed_label, self.seed):
+            widget.setVisible(mode == 0)
         self.y_label.setVisible(mode == 3)
         self.y_bits.setVisible(mode == 3)
-        self.shots_label.setText("Draws" if mode == 1 else "Shots")
+        self.clock_u.setVisible(mode == 1)
         self.reset()
+
+    def using_clock_u(self):
+        return self.mode.currentIndex() == 1 and self.clock_u.isChecked()
 
     def enable_clock(self):
         prefix = self.editor.document().firstBlock().text().lstrip()[:10].lower()
-        self.step_button.setEnabled(not prefix.startswith("0x"))
+        self.step_button.setEnabled(not self.using_clock_u() and not prefix.startswith("0x"))
         self.vault_button.setEnabled(True)
 
     def reset(self):
@@ -480,8 +481,10 @@ class CircuitWindow(W.QMainWindow):
         self.copy_address.setEnabled(False)
         self.copy_record.setEnabled(False)
         self.copy_amps.setEnabled(False)
-        self.address_label.setText("Jump address will appear here")
-        self.summary.setText("Jump returns amplitudes without sampling. Run circuit uses the selected output mode.")
+        self.address_label.setText("Wid clock address will appear here")
+        self.summary.setText("Clock U uses the initial single-qubit gates and replaces the remaining gates."
+                             if self.using_clock_u() else
+                             "Wid vault returns final amplitudes. Run circuit uses the selected output mode.")
         self.error.hide()
         self.status.setText("Ready")
         self.show_results(None)
@@ -514,7 +517,6 @@ class CircuitWindow(W.QMainWindow):
         if result.projected:
             details.append("Estimated")
         if self.job and self.job[2] and not clock:
-            details.insert(0, "Jump")
             if self.live is not None:
                 derived = self.live.derived | (model.values.keys() - self.live.amplitudes.keys())
                 count = len(derived.intersection(model.values))
@@ -547,7 +549,7 @@ class CircuitWindow(W.QMainWindow):
         self.worker.close()
         self.worker = None
 
-    def toggle_run(self, *, jump=False, clock_action=None):
+    def toggle_run(self, *, jump=False, clock_action=None, trace=False):
         if self.job is not None:
             self.stop_worker()
             self.finish("Stopped")
@@ -555,15 +557,19 @@ class CircuitWindow(W.QMainWindow):
         previous = self.manual_step
         self.reset()
         mode = self.mode.currentIndex()
-        if mode == 3 and not clock_action:
-            clock_action, jump = "vault", False
-        options = dict(top=self.top.value(), top_only=jump or bool(clock_action) or mode == 1,
+        if mode in (1, 3) and not clock_action and not jump:
+            clock_action = "vault"
+        options = dict(top=self.top.value(), top_only=jump or bool(clock_action),
                        bitstrings=self.words.text() if mode == 2 else None)
+        if mode == 1 and clock_action:
+            options["rank_only"] = True
+        if self.using_clock_u():
+            options["oracle"] = ClockUnitary()
         if mode == 3:
             options["y_bits"] = self.y_bits.value() or "auto"
         if not jump and not clock_action:
             options.update(shots=self.shots.value(), seed=self.seed.value())
-        self.job = self.editor.toPlainText(), options, jump, jump and self.trace.isChecked()
+        self.job = self.editor.toPlainText(), options, jump, jump and trace
         source = self.job[0]
         saved = source.lstrip()[:2].lower() == "0x"
         if saved and (clock_action == "vault" or jump):
@@ -572,12 +578,14 @@ class CircuitWindow(W.QMainWindow):
                 if clock_action == "vault":
                     # A submitted request uses the live clock. Only pasted
                     # output integers take the direct readout path.
-                    from .quantum.wid_register import _START, _tag
+                    from .quantum.wid_register import _START, _request, _tag
                     if _tag(raw) != _START:
                         state = read_vault(raw, limit=options["top"], words=options["bitstrings"],
-                                           y_bits=options.get("y_bits"))
+                                           y_bits=options.get("y_bits"), rank_only=mode == 1)
                         self.show_clock(raw, state.register, True, state.amplitude_coordinate, state.step)
                         return
+                    if mode == 1:
+                        raw = encode_run(_request(raw)[0], top=options["top"], top_only=True)
                 else:
                     stored = vault_readout(raw, options["top"], y_bits=options.get("y_bits"))
                     if stored is not None:
@@ -591,15 +599,6 @@ class CircuitWindow(W.QMainWindow):
                 return
         if clock_action:
             self.job += (clock_action, previous)
-        if self.last_run is not None and self.job == self.last_run[0]:
-            _, self.record, address, self.live, self.position = self.last_run
-            self.copy_slots.setEnabled(self.live is not None or self.position is not None)
-            if self.position is not None:
-                self.copy_slots.setText("Copy integer")
-            if address is not None:
-                self.show_address(address)
-            self.complete("Replayed last result")
-            return
         self.elapsed.start()
         request = self.job
         if clock_action == "vault":
@@ -633,7 +632,6 @@ class CircuitWindow(W.QMainWindow):
         self.examples.setEnabled(False)
         self.step_button.setEnabled(False)
         self.vault_button.setEnabled(False)
-        self.jump_button.setEnabled(False)
         self.run_button.setChecked(True)
         self.run_button.setText("Stop")
         self.summary.setText(f"Wid vault  ·  Endpoint reached in {self.seek_ms} ms  ·  Resolving slots…"
@@ -646,15 +644,19 @@ class CircuitWindow(W.QMainWindow):
         self.address = value
         self.copy_address.setEnabled(True)
         digits = hex(value)
-        self.address_label.setText(f"Jump address   {digits[:12]}…{digits[-10:]}")
+        self.address_label.setText(f"Wid clock   {digits[:12]}…{digits[-10:]}")
 
     def show_clock(self, raw, record, finished, coordinate, tick):
         self.position = raw
         self.manual_step = 0 if finished else tick
         self.address = coordinate
         self.copy_address.setEnabled(coordinate is not None)
-        self.address_label.setText(f"Wid clock   0x{coordinate:016x}" if coordinate is not None
-                                   else "Replayed saved amplitudes")
+        if coordinate is None:
+            self.address_label.setText("Replayed saved amplitudes")
+        elif coordinate.bit_length() > 64:
+            self.address_label.setText(f"Wid endpoint  ·  low 64 bits  0x{coordinate & ((1<<64)-1):016x}")
+        else:
+            self.address_label.setText(f"Wid clock   0x{coordinate:016x}")
         self.copy_slots.setEnabled(True)
         self.copy_slots.setText("Copy integer" if finished else "Copy step")
         result = read_run(record)
@@ -664,12 +666,16 @@ class CircuitWindow(W.QMainWindow):
             self.record = record
             self.copy_record.setEnabled(True)
         label = "Final amplitudes" if finished else "Intermediate amplitudes"
+        if self.job[1].get("oracle") is not None and coordinate is not None:
+            label = "Clock U (×3)  ·  Initial single-qubit gates only  ·  q[0] is the low bit"
         if result.y_bits is not None:
             label += f"  ·  {result.y_bits} y bits  ·  x = 1"
             if not result.amplitudes:
                 label += "  ·  No nonzero amplitudes"
         if finished and result.requested and not self.job[1]["bitstrings"]:
-            if all(int(word, 2) == i for i, word in enumerate(result.amplitudes)):
+            if self.job[1].get("rank_only"):
+                label += "  ·  Stored positions sorted by probability"
+            elif all(int(word, 2) == i for i, word in enumerate(result.amplitudes)):
                 label += f"  ·  Fixed positions 0–{len(result.amplitudes)-1}"
             else:
                 label += "  ·  Selected positions"
@@ -693,6 +699,18 @@ class CircuitWindow(W.QMainWindow):
             elif kind == "vault_tick":
                 self.activity.setText(f"Wid vault  ·  Clock at gate {value:,}  ·  Resolving output slots…")
                 self.activity.show()
+            elif kind == "vault_stream":
+                storage, rank, stage, done, total, work = value
+                detail = f"  ·  {work:,} block operations" if work else ""
+                self.activity.setText(f"{stage}  ·  {done:,} of {total:,}  ·  {storage}{detail}")
+                self.activity.show()
+                if storage == "on demand":
+                    self.workspace_note.setText(
+                        f"Recomputing blocks of a 2^{rank} coefficient table within the memory budget. "
+                        "A full ranking can take a very long time.")
+                    self.workspace_note.show()
+                else:
+                    self.workspace_note.hide()
             elif kind == "vault_result":
                 record, coordinate, tick = value
                 self.show_clock(record, record, True, coordinate, tick)
@@ -781,7 +799,6 @@ class CircuitWindow(W.QMainWindow):
                 return
             elif kind == "done":
                 self.record = value
-                self.last_run = self.job, value, self.address, self.live, self.position
                 self.complete(f"Complete  ·  {self.elapsed.elapsed()/1000:.3f} s")
                 return
 
@@ -806,7 +823,6 @@ class CircuitWindow(W.QMainWindow):
         self.open_button.setEnabled(True)
         self.examples.setEnabled(True)
         self.enable_clock()
-        self.jump_button.setEnabled(True)
         self.run_button.setChecked(False)
         self.run_button.setText("Run circuit")
         self.status.setText(status)

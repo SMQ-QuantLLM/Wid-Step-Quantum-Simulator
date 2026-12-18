@@ -3,7 +3,7 @@
 from time import monotonic
 
 from .quantum import (NetworkState, WidOracle, encode_run, jump_record, read_integer, read_position,
-                      read_run, read_slots, select_amplitudes)
+                      read_run, read_slots, read_vault, select_amplitudes)
 from .quantum.wid_register import _SELECTED, _VAULT_RECORDS, _ranked_fields, _tag, _word_record
 from .quantum.wid_integer import INTEGER, vault_fields
 from .quantum.wid_network import fixed_words
@@ -13,6 +13,8 @@ from .quantum.wid_step import Endpoint, y_width
 def _clock_readout(state, options):
     if options["bitstrings"]:
         return select_amplitudes(state.register, options["bitstrings"])
+    if options.get("rank_only"):
+        return read_vault(state.register, limit=options["top"], rank_only=True).register
     width = options.get("y_bits", state.y_bits)
     if width == "auto" and state.y_bits is not None:
         width = state.y_bits
@@ -190,8 +192,18 @@ def serve(pipe):
                     source, options, _, _, action, previous = request
                     settings = options.copy()
                     width = settings.pop("y_bits", None)
+                    rank_only = settings.pop("rank_only", False)
+                    oracle = settings.pop("oracle", None)
                     endpoint = source if isinstance(source, Endpoint) else None
                     raw = endpoint.source if endpoint is not None else encode_run(source, **settings)
+                    if oracle is not None:
+                        live = live_key = None
+                        if endpoint is None:
+                            endpoint = Endpoint.seek(raw)
+                        record = WidOracle.submit(raw).amplitude_record(
+                            oracle=oracle, rank_only=rank_only, address=endpoint.register)
+                        pipe.send(("vault_result", (record, endpoint.register, None)))
+                        continue
                     if not previous or live_key != (raw, width):
                         live = WidOracle.submit(raw).circuit_clock(y_bits=width)
                         live_key = raw, width
@@ -199,7 +211,16 @@ def serve(pipe):
                     if live is None or (previous and live.state.step != previous):
                         raise ValueError("The circuit clock was reset. Start from the input again.")
                     if action == "vault":
-                        state = live.vault(endpoint=endpoint,
+                        next_report = 0
+
+                        def stream(storage, rank, stage, done, total, work):
+                            nonlocal next_report
+                            now = monotonic()
+                            if now >= next_report:
+                                pipe.send(("vault_stream", (storage, rank, stage, done, total, work)))
+                                next_report = now + .25
+
+                        state = live.vault(endpoint=endpoint, rank_only=rank_only, on_stream=stream,
                                            progress=lambda tick: pipe.send(("vault_tick", tick)))
                         pipe.send(("vault_result", (state.register, state.amplitude_coordinate, state.step)))
                         live = live_key = None

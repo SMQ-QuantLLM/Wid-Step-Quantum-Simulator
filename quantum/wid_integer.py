@@ -614,7 +614,8 @@ class CircuitClock:
     def finished(self):
         return self._total is not None and self._state.step == self._total
 
-    def step(self, count=1, *, progress=None, on_address=None, endpoint=None):
+    def step(self, count=1, *, progress=None, on_address=None, endpoint=None,
+             rank_only=False, on_stream=None):
         """Hold on zero, advance a count, or resolve the terminal step on None."""
         if count is None:
             if isinstance(self._state, VaultState):
@@ -631,12 +632,13 @@ class CircuitClock:
             # Commit only once the terminal transfer has produced its slots.
             result = vault(self._qubits, self._state, self.coordinate, self._operations,
                            endpoint, self._budget, progress, finished=self.finished,
-                           y_bits=self._y_bits)
+                           y_bits=self._y_bits, rank_only=rank_only, on_stream=on_stream)
             self._state, self._total = result, result.step
             self._positions.close()
             self._operations = self._source = None
             return result
-        if endpoint is not None or progress is not None or on_address is not None:
+        if (endpoint is not None or progress is not None or on_address is not None
+                or rank_only or on_stream is not None):
             raise ValueError("Endpoint options require step(None)")
         count = index(count)
         if count < 0:
@@ -646,9 +648,11 @@ class CircuitClock:
             self._state = IntegerState(_export(next(self._positions), self._source))
         return self.state
 
-    def vault(self, *, progress=None, on_address=None, endpoint=None):
+    def vault(self, *, progress=None, on_address=None, endpoint=None,
+              rank_only=False, on_stream=None):
         """Advance from the current Wid step to the final amplitude slots."""
-        return self.step(None, progress=progress, on_address=on_address, endpoint=endpoint)
+        return self.step(None, progress=progress, on_address=on_address, endpoint=endpoint,
+                         rank_only=rank_only, on_stream=on_stream)
 
 
 def integer_oracle(n, operations, source, budget, *, on_position=None, progress=None, trace=True,

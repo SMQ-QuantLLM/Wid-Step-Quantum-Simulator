@@ -105,6 +105,27 @@ class _DecisionCounts:
         return word, key
 
 
+def _phase_values(width, marked, rounds):
+    """Signed amplitudes of the two classes, with a shared scale."""
+    size = 1 << width
+    # The two amplitudes are signed integers with a common scale. The
+    # actual H-X-MCX-X-H gates implement I - 2|s><s|, including its sign.
+    a = b = 1
+    for _ in range(rounds):
+        total = (size - marked)*b - marked*a
+        a, b = -(a << (width-1)) - total, (b << (width-1)) - total
+    shift = width + 2*rounds*(width-1)
+    weights = b*b, a*a
+    if width >= 2 * SCALE_BITS:
+        scale = uniform_scale(shift)
+        values = (b * scale, a * scale)
+    else:
+        scale = 1 << (shift // 2)
+        factor = sqrt(.5) if shift % 2 else 1.
+        values = (b/scale * factor, a/scale * factor)
+    return shift, weights, values
+
+
 class _PhaseReadout(_DecisionCounts):
     """Keep the full Born distribution using counts on decision branches."""
 
@@ -113,21 +134,7 @@ class _PhaseReadout(_DecisionCounts):
         width = len(wires)
         marked = self.marked
         size = 1 << width
-        # The two amplitudes are signed integers with a common scale. The
-        # actual H-X-MCX-X-H gates implement I - 2|s><s|, including its sign.
-        a = b = 1
-        for _ in range(rounds):
-            total = (size - marked)*b - marked*a
-            a, b = -(a << (width-1)) - total, (b << (width-1)) - total
-        self.shift = width + 2*rounds*(width-1)
-        self.weights = b*b, a*a
-        if width >= 2 * SCALE_BITS:
-            scale = uniform_scale(self.shift)
-            self.values = (b * scale, a * scale)
-        else:
-            scale = 1 << (self.shift // 2)
-            factor = sqrt(.5) if self.shift % 2 else 1.
-            self.values = (b/scale * factor, a/scale * factor)
+        self.shift, self.weights, self.values = _phase_values(width, marked, rounds)
 
         # Equal-amplitude classes need only representatives for top-k.
         # Shots below use every member, independently of this display list.
@@ -383,7 +390,68 @@ class _LayeredPhaseReadout(_DecisionCounts):
         return self._rows(zip(keys, ranks))
 
 
-def phase_prefix(operations, n, budget, limit, progress):
+def _explicit_phase(sections, wires, phase, n, rounds, limit):
+    """Recognize the reversible equality tests emitted by phase_oracle."""
+    from itertools import islice
+    from types import SimpleNamespace
+    from .wid_jump import _bits_for_words
+
+    width = len(wires)
+    masks = {q: 1 << (width-1-i) for i, q in enumerate(wires)}
+    scratch = sorted(set(range(n)) - masks.keys() - {phase})
+    if len(scratch) < width-2:
+        return None
+    prefix = wires[0]
+    compute = []
+    for q, work in zip(wires[1:-1], scratch):
+        compute.append(("CCX", (prefix, q, work), ()))
+        prefix = work
+    toggle = ("CCX", (prefix, wires[-1], phase), ()) if width > 1 else ("CX", (prefix, phase), ())
+    test = compute + [toggle] + compute[::-1]
+
+    def marked_words(ops):
+        result = set()
+        i = 0
+        while i < len(ops):
+            word = (1 << width)-1
+            start = i
+            while i < len(ops) and ops[i][0] == "X":
+                q, = ops[i][1]
+                if q not in masks:
+                    return None
+                word ^= masks[q]
+                i += 1
+            flips = ops[start:i]
+            if ops[i:i+len(test)] != test:
+                return None
+            i += len(test)
+            if ops[i:i+len(flips)] != flips:
+                return None
+            i += len(flips)
+            result.symmetric_difference_update((word,))
+        return result
+
+    if marked_words(sections[1]) != {0}:
+        return None
+    marked = marked_words(sections[0])
+    if marked is None:
+        return None
+    _, weights, values = _phase_values(width, len(marked), rounds)
+    candidates = []
+    if weights[1]:
+        candidates.extend(sorted(marked)[:limit])
+    if weights[0]:
+        unmarked = (i for i in range(1 << width) if i not in marked)
+        candidates.extend(islice(unmarked, limit))
+    candidates.sort(key=lambda word: (-weights[word in marked], word))
+    chosen = candidates[:limit]
+    bits = np.zeros((len(chosen), n), np.uint8)
+    bits[:, wires] = _bits_for_words(chosen, width)
+    bits[:, phase] = 1
+    return SimpleNamespace(words=bits, amplitudes=amplitudes([values[w in marked] for w in chosen]))
+
+
+def phase_prefix(operations, n, budget, limit, progress, *, direct=False):
     """Recognize a clean phase circuit before planning an exponential readout.
 
     Reject other preparations as soon as possible. Keep the terminal
@@ -406,12 +474,12 @@ def phase_prefix(operations, n, budget, limit, progress):
             end = len(ops)
     if not prepared or not end:
         return None
-    readout = phase_readout(ops[:end], n, budget - len(ops)*256, limit, progress)
+    readout = phase_readout(ops[:end], n, budget - len(ops)*256, limit, progress, direct=direct)
     if readout is not None:
         return readout, ops[end:]
 
 
-def phase_readout(ops, n, budget, limit, progress):
+def phase_readout(ops, n, budget, limit, progress, *, direct=False):
     """Prove a repeated sign block and a zero-word reflection from the gates."""
     if not ops or ops[-1][0] != "H" or ops[0][0] != "H":
         return None
@@ -449,6 +517,10 @@ def phase_readout(ops, n, budget, limit, progress):
         if i+period > len(ops)-1 or ops[i:i+period] != block:
             return None
         i += period
+    if direct:
+        if any(layers):
+            return None
+        return _explicit_phase(sections, wires, phase, n, len(layers), limit)
     groups = _wire_groups(layers, wires, phase) if any(layers) else None
     if any(layers) and groups is None:
         return None

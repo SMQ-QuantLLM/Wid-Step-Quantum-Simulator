@@ -3,6 +3,7 @@
 from operator import index
 
 from .phase import phase_oracle
+from .wid_clock import ClockUnitary
 from .wid_integer import CircuitClock, IntegerState, VaultState
 from .wid_network import NetworkState
 from .wid_slots import FromSlot, SlotSnapshot, read_slots
@@ -15,7 +16,7 @@ from .wid_register import (
 )
 
 __all__ = [
-    "CircuitClock", "FromSlot", "IntegerState", "NetworkState", "SlotSnapshot", "VaultState", "WID_LEADERS",
+    "CircuitClock", "ClockUnitary", "FromSlot", "IntegerState", "NetworkState", "SlotSnapshot", "VaultState", "WID_LEADERS",
     "WidJumpUnavailable", "WidWorkspaceExceeded", "WidOracle", "WidResult", "WidSnapshot",
     "encode_run", "execute_run", "iter_amplitudes",
     "iter_shots", "jump", "jump_record", "phase_oracle", "rank_y", "read_integer", "read_position", "read_run",
@@ -24,25 +25,40 @@ __all__ = [
 
 
 def vault(circuit, *, top=None, bitstrings=None, y_bits=None, workspace_mib=None,
-          progress=None, on_address=None):
-    """Take a circuit, request integer or live clock to its final Wid step."""
+          progress=None, on_address=None, rank_only=False, on_stream=None, oracle=None):
+    """Take a circuit, request integer or live clock to its final Wid step.
+
+    rank_only requests probability leaders across all outputs of a circuit.
+    For saved results it orders the stored rows. on_stream receives storage,
+    rank, stage, done, total, work. An oracle callable supplies the rows
+    for a fresh amplitude request without opening a circuit clock.
+    """
     from .wid_register import _START, _request, _tag
 
     if isinstance(circuit, CircuitClock):
+        if oracle is not None:
+            raise ValueError("Supply the original circuit or request integer for a custom oracle.")
         if any(opt is not None for opt in (top, bitstrings, y_bits, workspace_mib)):
             raise ValueError("Set output and workspace options when opening the clock.")
-        return circuit.vault(progress=progress, on_address=on_address)
+        return circuit.vault(progress=progress, on_address=on_address,
+                             rank_only=rank_only, on_stream=on_stream)
     if isinstance(circuit, str):
         circuit = encode_run(circuit, top=WID_LEADERS if top is None else top,
                              top_only=True, bitstrings=bitstrings)
     elif _tag(index(circuit)) != _START:
-        return read_vault(circuit, limit=top, words=bitstrings, y_bits=y_bits)
+        return read_vault(circuit, limit=top, words=bitstrings, y_bits=y_bits, rank_only=rank_only)
     elif top is not None or bitstrings is not None:
         text, _, _, count, _, words = _request(circuit, with_words=True)
         circuit = encode_run(text, top=count if top is None else top, top_only=True,
                              bitstrings=words if bitstrings is None else bitstrings)
+    if oracle is not None:
+        if y_bits is not None or (rank_only and _request(circuit, with_words=True)[-1] is not None):
+            raise ValueError("Choose either top states or explicit words for an amplitude oracle.")
+        record = jump_record(circuit, workspace_mib=workspace_mib, oracle=oracle, on_address=on_address)
+        return read_vault(record)
     clock = WidOracle.submit(circuit).circuit_clock(workspace_mib=workspace_mib, y_bits=y_bits)
-    return clock.vault(progress=progress, on_address=on_address)
+    return clock.vault(progress=progress, on_address=on_address,
+                       rank_only=rank_only, on_stream=on_stream)
 
 
 def rank_y(circuit, *, y_bits="auto", top=WID_LEADERS, workspace_mib=None):
@@ -77,9 +93,14 @@ def rank_y(circuit, *, y_bits="auto", top=WID_LEADERS, workspace_mib=None):
 def run(qasm: str, *, shots: int = 1024, seed: int = 42, top: int = WID_LEADERS,
         top_only: bool = False, bitstrings=None, jump_only: bool = False,
         allow_estimates: bool = False, on_address=None, on_preview=None,
-        progress=None, on_update=None, on_position=None) -> WidResult:
-    """Evaluate a circuit. Jump returns an amplitude-only result even in shot mode."""
-    request = encode_run(qasm, shots, seed, top, top_only=top_only or jump_only, bitstrings=bitstrings)
+        progress=None, on_update=None, on_position=None, oracle=None) -> WidResult:
+    """Evaluate a circuit. A custom amplitude oracle supplies a stream of candidate rows."""
+    request = encode_run(qasm, shots, seed, top, top_only=top_only or jump_only or oracle is not None,
+                         bitstrings=bitstrings)
+    if oracle is not None:
+        return read_run(jump_record(request, oracle=oracle, on_address=on_address,
+                                    on_preview=on_preview, progress=progress,
+                                    on_update=on_update, on_position=on_position))
     _, result = read_position(request, jump_only=jump_only, allow_estimates=allow_estimates,
                               on_address=on_address, on_preview=on_preview, progress=progress,
                               on_update=on_update, on_position=on_position)

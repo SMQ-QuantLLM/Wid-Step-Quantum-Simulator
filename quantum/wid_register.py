@@ -338,8 +338,9 @@ class WidOracle:
                               project=None if ranked else project)
 
     def amplitude_record(self, *, workspace_mib=None, progress=None, oracle=None,
-                         on_update=None, address=None, on_position=None, trace=True, on_preview=None):
-        """Decode final output fields from a cut or from the completed integer."""
+                         on_update=None, address=None, on_position=None, trace=True, on_preview=None,
+                         rank_only=None):
+        """Decode final output fields, or stream a supplied oracle into the live slots."""
         from .wid_jump import _check, WID_LEADERS
         from .wid_projection import read_blocks
 
@@ -348,7 +349,21 @@ class WidOracle:
             raise ValueError("Wid Step workspace must be a positive number of MiB")
         if address is None:
             address = self.at_tick(-1).address
-        text, _, _, top, _, words = _request(self.register, with_words=True)
+        text, shots, _, top, _, words = _request(self.register, with_words=True)
+        if rank_only is None:
+            rank_only = not shots and words is None
+        if rank_only and oracle is None:
+            from .wid_step import Endpoint
+
+            endpoint = Endpoint(address, self.input_bits)
+            report = (lambda tick: progress("gates", tick, tick, tick, tick)) if progress else None
+            state = self.circuit_clock(workspace_mib=size).vault(
+                endpoint=endpoint, rank_only=True, progress=report)
+            if on_update:
+                slots = AmplitudeSlots(state.qubits, self.slots, self.input_bits, address, on_update)
+                for i, (word, value) in enumerate(state.iter_amplitudes()):
+                    slots.put(i, word, value)
+            return state.register
         if oracle is None and (on_position is None or not trace):
             basis = _basis_source(text, self.register, size, progress)
             if basis is not None:
@@ -395,15 +410,23 @@ class WidOracle:
             return slots.filled == slots.capacity
 
         if oracle is not None:
-            output = oracle(text)
-            if isinstance(output, int):
-                state = read_integer(output)
-                if state.qubits != self.qubits:
-                    raise ValueError("Unexpected oracle width")
-                if on_position:
-                    on_position(output)
+            from .wid_clock import ClockUnitary
+
+            if isinstance(oracle, ClockUnitary):
+                output = oracle.rows(self.qubits, words=words, limit=slots.capacity,
+                                     operations=lambda: self._operations(self.register, size)())
             else:
+                output = oracle(text)
+            if not isinstance(output, int):
                 return _custom_amplitudes(output, words, slots)
+            state = read_integer(output)
+            if state.qubits != self.qubits:
+                raise ValueError("Unexpected oracle width")
+            if on_position:
+                on_position(output)
+            if words is None:
+                return _custom_amplitudes(_oracle_leaders(state, slots.capacity), None, slots)
+            words = _bitstrings(words, self.qubits)
         else:
             # Tracing requests every gate. Otherwise retain shortcuts with a
             # proved expression for the entire requested set of coefficients.
@@ -467,10 +490,12 @@ class WidOracle:
         source = self.register
         # The clock needs only the submitted integer, even during parsing.
         clock = start_clock() if start_clock is not None else None
-        if jump_only:
+        _, shots, _, _, _, words = _request(source, with_words=True)
+        ranked = not jump_only and not shots and words is None
+        if jump_only or ranked or oracle is not None:
             value = self.amplitude_record(workspace_mib=workspace_mib, progress=progress,
                                           oracle=oracle, on_update=on_update, on_position=on_position,
-                                          on_preview=preview, trace=trace,
+                                          on_preview=preview, trace=trace, rank_only=ranked,
                                           address=clock.result() if clock is not None else None)
             if publish is not None:
                 publish(value)
@@ -569,7 +594,7 @@ class WidOracle:
             position = origin.amplitude_record(workspace_mib=workspace_mib, progress=progress,
                                                oracle=oracle, on_update=on_update,
                                                on_position=on_position, trace=trace,
-                                               on_preview=on_preview, address=address)
+                                               on_preview=on_preview, address=address, rank_only=False)
             if on_jump is not None:
                 on_jump(position, read_run(position))
             yield replace(origin, register=position, tick=-1, _bits=width,
@@ -1343,12 +1368,12 @@ def _requested_record(qasm, words, source, workspace_mib, jump_only, progress, s
 
 
 def _leader_record(n, operations, limit, window, slots, *, progress=None, allow_ties=True,
-                   allow_dense=False):
+                   allow_dense=False, direct=False):
     """Share Jump's source ranking and slot layout with a clock already at its endpoint."""
     from .wid_leaders import source_leaders
 
     result = source_leaders(n, operations, limit, window, progress, allow_ties=allow_ties,
-                            allow_dense=allow_dense, slots=slots)
+                            allow_dense=allow_dense, slots=slots, direct=direct)
     if result is None:
         return None
     bits, values = result
@@ -1942,13 +1967,30 @@ def _word_record(n, entries, *, requested, y_bits=None):
     return _ranked_record(n, packed, amps, requested=requested)
 
 
+def _oracle_leaders(state, limit):
+    """Read only global ranks explicitly published by an integer oracle."""
+    from .wid_jump import WidJumpUnavailable
+
+    record = state.vault_record
+    if record is not None and _tag(record) == _RANKED:
+        return read_top(record, limit=limit).items()
+    if (isinstance(state, IntegerState) and state.rank_positions is not None
+            and state.y_bits is None):
+        return (row for i in range(limit) if (row := state.rank(i)) is not None)
+    raise WidJumpUnavailable(
+        "The oracle snapshot has no stored global ranks. Return a ranked Vault record "
+        "or (word, amplitude) pairs, or request explicit bitstrings.")
+
+
 def _custom_amplitudes(output, words, slots):
     """Consume a mapping or a stream. Keep at most the current top k for ranked output."""
     from collections.abc import Mapping
 
     requested = None if words is None else {w: i for i, w in enumerate(_bitstrings(words, slots.n))}
     ranks = {}
+    supplied = False
     for word, value in (output.items() if isinstance(output, Mapping) else output):
+        supplied = True
         _bitstrings([word], slots.n)
         if requested is not None:
             if word in requested:
@@ -1961,6 +2003,8 @@ def _custom_amplitudes(output, words, slots):
             raise ValueError("Oracle returned a non-finite amplitude")
         if word in ranks:
             raise ValueError("Duplicate oracle word")
+        if not value:
+            continue
         replace = slots.filled == slots.capacity
         if replace:
             last = max(ranks, key=lambda w: (-ranks[w][1], w))
@@ -1971,6 +2015,10 @@ def _custom_amplitudes(output, words, slots):
             slot = slots.filled
         slots.put(slot, word, value, derived=inferred, replace=replace)
         ranks[word] = slot, abs(value)
+    if requested is None and not ranks:
+        if supplied:
+            raise ValueError("Oracle supplied only zero amplitudes for ranking")
+        raise ValueError("Oracle supplied no rows. Return a fresh iterator for each request.")
     return _seal_slots(slots, requested=words is not None, sort=words is None)
 
 

@@ -4,6 +4,7 @@ from .wid_integer import VaultState
 from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, _check, _connected_groups
 from .wid_network import NETWORK_QUBITS, fixed_words, selected_rows
 from .wid_precision import PROMOTE, wide
+from .wid_readout import _by_probability
 from .wid_slots import AmplitudeSlots
 from .wid_step import AmplitudeClock, work_suffix, y_width
 
@@ -26,24 +27,49 @@ def _wide(n, budget):
     return n >= NETWORK_QUBITS or (16 << n) >= budget
 
 
-def _jump_record(n, gates, limit, target, budget):
+def _jump_record(n, gates, limit, target, budget, *, rank_only=False):
     """Use Jump's automatic readout on the gates addressed by the single Vault seek."""
-    from .wid_register import _leader_record, _word_record
+    from .wid_register import _leader_record, _word_record, read_top
 
     slots = AmplitudeSlots(n, limit, AmplitudeClock.width, target, None)
-    ranked = _leader_record(n, lambda: iter(gates), limit, budget, slots)
+    ranked = _leader_record(n, lambda: iter(gates), limit, budget, slots, direct=True)
     if ranked is not None:
+        if rank_only:
+            rows = _by_probability(read_top(ranked, limit=None).items(), limit)
+            return _word_record(n, rows, requested=False)
         return ranked
 
-    # Jump reads fixed labels on a network with no source ranking. Keep
-    # its selection tag and order without constructing a network snapshot.
+    if rank_only:
+        return None
+    # Fixed words are only available in automatic, unranked readout.
     rows = selected_rows(n, gates, fixed_words(n, limit), budget)
     if rows is not None:
         return _word_record(n, list(rows), requested=True)
     return None
 
 
-def _rows(n, gates, words, limit, budget, suffix=None):
+def _ranking(n, gates, limit, budget, endpoint, on_stream):
+    """Use a single complete register for each independent operator."""
+    if 64 << n <= budget:
+        from .wid_radix import radix_rows
+
+        return radix_rows(n, gates, limit, budget, endpoint, on_stream)
+    from .wid_spectrum import frame_ranking
+
+    try:
+        return frame_ranking(n, gates, limit, budget, endpoint, on_stream)
+    except WidWorkspaceExceeded:
+        # Read-only controls can certify the global winners without storing
+        # all independent coefficients of the Clifford frame.
+        from .wid_bounds import bounded_rows
+
+        rows = bounded_rows(n, gates, None, limit, budget)
+        if rows is None:
+            raise
+        return rows
+
+
+def _rows(n, gates, words, limit, budget, suffix=None, *, on_stream=None):
     from .wid_bounds import bounded_rows
 
     try:
@@ -55,11 +81,11 @@ def _rows(n, gates, words, limit, budget, suffix=None):
     if rows is None:
         from .wid_spectrum import spectrum_rows
 
-        rows = spectrum_rows(n, gates, words, limit, budget, suffix)
+        rows = spectrum_rows(n, gates, words, limit, budget, suffix, on_stream=on_stream)
     return rows
 
 
-def _independent(n, groups, words, limit, budget, suffix=None):
+def _independent(n, groups, words, limit, budget, suffix=None, *, on_stream=None, endpoint=None):
     """Combine only the best k products across independent sets of wires.
 
     Every discarded prefix has k alternatives at least as strong for
@@ -79,7 +105,7 @@ def _independent(n, groups, words, limit, budget, suffix=None):
         for wires, program in groups:
             labels = ["".join(w[q] for q in wires) for w in words]
             local = list(dict.fromkeys(labels))
-            values = dict(_rows(len(wires), program, local, limit, budget))
+            values = dict(_rows(len(wires), program, local, limit, budget, on_stream=on_stream))
             for w, label in zip(words, labels):
                 result[w] = multiply(result[w], values[label])
         return result.items()
@@ -92,7 +118,11 @@ def _independent(n, groups, words, limit, budget, suffix=None):
     for wires, program in groups:
         local = []
         fixed = _local_suffix(n, wires, suffix)
-        for bits, amp in _rows(len(wires), program, None, limit, budget, fixed):
+        if endpoint is not None:
+            entries = _ranking(len(wires), program, limit, budget, endpoint, on_stream)
+        else:
+            entries = _rows(len(wires), program, None, limit, budget, fixed, on_stream=on_stream)
+        for bits, amp in entries:
             label = sum(1 << (n-1-q if suffix is None else q)
                         for q, bit in zip(wires, bits) if bit == "1")
             local.append((label, amp))
@@ -105,14 +135,15 @@ def _independent(n, groups, words, limit, budget, suffix=None):
     return [(format(code, f"0{n}b"), amp) for code, amp in best]
 
 
-def vault(n, state, start, operations, endpoint, budget, progress, *, finished=False, y_bits=None):
+def vault(n, state, start, operations, endpoint, budget, progress, *, finished=False, y_bits=None,
+          rank_only=False, on_stream=None):
     """Resolve the transfer addressed by the terminal step."""
     from .wid_bounds import basis_output, basis_rows
     from .wid_register import _bitstrings, _request, _word_record
 
     text, _, _, top, _, words = _request(endpoint.source, with_words=True)
-    if y_bits is not None and words is not None:
-        raise ValueError("Choose either explicit words or a y ranking.")
+    if sum((y_bits is not None, words is not None, rank_only)) > 1:
+        raise ValueError("Choose either top states, explicit words or a y ranking.")
     limit = min(WID_LEADERS, top)
     previous = state.step if state is not None else 0
     gates = []
@@ -159,14 +190,23 @@ def vault(n, state, start, operations, endpoint, budget, progress, *, finished=F
             record = _word_record(n, rows, requested=words is not None, y_bits=y_bits)
             return VaultState(record, n, tick, target, y_bits)
         if words is None and suffix is None and n >= NETWORK_QUBITS:
-            record = _jump_record(n, gates, limit, target, available)
+            record = _jump_record(n, gates, limit, target, available, rank_only=rank_only)
             if record is not None:
                 return VaultState(record, n, tick, target)
+        if words is None and suffix is None:
+            groups = _connected_groups(gates) if 64 << n > available else ()
+            if groups and (len(groups) > 1 or len(groups[0][0]) < n):
+                rows = _independent(n, groups, None, limit, available, endpoint=endpoint,
+                                    on_stream=on_stream)
+            else:
+                rows = _ranking(n, gates, limit, available, endpoint, on_stream)
+            record = _word_record(n, rows, requested=False)
+            return VaultState(record, n, tick, target)
         groups = _connected_groups(gates) if _wide(n, available) else ()
         if len(groups) > 1:
-            rows = _independent(n, groups, words, limit, available, suffix)
+            rows = _independent(n, groups, words, limit, available, suffix, on_stream=on_stream)
         else:
-            rows = _rows(n, gates, words, limit, available, suffix)
+            rows = _rows(n, gates, words, limit, available, suffix, on_stream=on_stream)
     elif state is not None:
         rows = state.iter_amplitudes(words=words, limit=limit, y_bits=y_bits)
     elif suffix is not None:
@@ -175,5 +215,6 @@ def vault(n, state, start, operations, endpoint, budget, progress, *, finished=F
         zero = "0"*n
         rows = [(word, int(word == zero)) for word in (words or [zero])]
 
-    record = _word_record(n, list(rows), requested=words is not None, y_bits=y_bits)
+    entries = _by_probability(rows, limit) if rank_only else list(rows)
+    record = _word_record(n, entries, requested=words is not None, y_bits=y_bits)
     return VaultState(record, n, tick, target, y_bits)

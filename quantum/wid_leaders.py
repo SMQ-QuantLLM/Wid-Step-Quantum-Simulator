@@ -312,7 +312,8 @@ def _product_leaders(n, operations, limit, slots=None, window=0):
     return _finish(bits, values, tail)
 
 
-def source_leaders(n, operations, limit, window, progress, *, allow_ties, allow_dense=True, slots=None):
+def source_leaders(n, operations, limit, window, progress, *, allow_ties, allow_dense=True, slots=None,
+                   direct=False):
     """Read a restartable source without creating an invocation or transition list."""
     def calls():
         for i, op in enumerate(operations()):
@@ -334,7 +335,7 @@ def source_leaders(n, operations, limit, window, progress, *, allow_ties, allow_
         # The general frame treats work-wire flips as independent axes.
         # Prove the Boolean oracle first, while those wires are still explicit.
         from .wid_phase_oracle import phase_prefix
-        phase = phase_prefix(calls(), n, window, limit, progress)
+        phase = phase_prefix(calls(), n, window, limit, progress, direct=direct)
         if phase is not None:
             readout, suffix = phase
             ranked = _finish(readout.words, readout.amplitudes, suffix)

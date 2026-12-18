@@ -135,6 +135,9 @@ class Results(C.QAbstractTableModel):
 
     def __init__(self, result, parent):
         super().__init__(parent)
+        self.y_bits = result.y_bits
+        if self.y_bits is not None:
+            self.columns = ("y", "Magnitude", "Amplitude")
         self.values = dict([result.overlap]) if result.overlap else result.amplitudes
         self.counts = result.counts
         self.words = list(self.values) + [w for w in self.counts if w not in self.values]
@@ -146,8 +149,8 @@ class Results(C.QAbstractTableModel):
         return 4 if self.counts else 3
 
     def headerData(self, section, orientation, role):
-        if role == C.Qt.DisplayRole and orientation == C.Qt.Horizontal:
-            return self.columns[section]
+        if role == C.Qt.DisplayRole:
+            return self.columns[section] if orientation == C.Qt.Horizontal else str(section)
 
     def data(self, index, role):
         if not index.isValid():
@@ -166,12 +169,16 @@ class Results(C.QAbstractTableModel):
             return float(abs(amp)**2)
         if role == C.Qt.DisplayRole:
             if col == 0:
+                if self.y_bits is not None:
+                    return str(int(word[:self.y_bits][::-1], 2))
                 return word
             if col == 3:
                 return f"{self.counts.get(word, 0):,}"
             if amp is None:
                 return "—"
             if col == 1:
+                if self.y_bits is not None:
+                    return _number(abs(amp))
                 percent = abs(amp)**2 * 100
                 return (_number(percent) if 0 < percent < .01 else f"{float(percent):.2f}") + "%"
             return _amplitude(amp)
@@ -246,7 +253,7 @@ class CircuitWindow(W.QMainWindow):
         self.step_button.setToolTip("Advance one OpenQASM operation and inspect its state (F10).")
         header.addWidget(self.step_button)
         self.vault_button = button("Wid vault", lambda: self.toggle_run(clock_action="vault"), "Shift+F10")
-        self.vault_button.setToolTip("Jump to the end and save up to 16 amplitudes (Shift+F10).")
+        self.vault_button.setToolTip("Jump to the end and save the final amplitudes (Shift+F10).")
         header.addWidget(self.vault_button)
         self.jump_button = button("Jump", lambda: self.toggle_run(jump=True), "Ctrl+J")
         self.jump_button.setToolTip("Read amplitudes without sampling. Wide grids use fixed output positions (Ctrl+J).")
@@ -275,7 +282,7 @@ class CircuitWindow(W.QMainWindow):
         self.editor.textChanged.connect(self.reset)
         self.words.textChanged.connect(self.reset)
         self.trace.toggled.connect(self.reset)
-        for field in (self.shots, self.seed, self.top):
+        for field in (self.shots, self.seed, self.top, self.y_bits):
             field.valueChanged.connect(self.reset)
         self.editor.setPlainText(BELL)
 
@@ -307,7 +314,8 @@ class CircuitWindow(W.QMainWindow):
         grid = W.QGridLayout(self.settings)
         grid.setContentsMargins(0, 0, 0, 0)
         self.mode = W.QComboBox()
-        self.mode.addItems(["Shots and amplitudes", "Top states only", "Selected amplitudes"])
+        self.mode.addItems(["Shots and amplitudes", "Top states only", "Selected amplitudes",
+                            "Rank y by magnitude  ·  x = 1 (e = 0)"])
         grid.addWidget(self.mode, 0, 0, 1, 3)
         self.fields = W.QWidget()
         fields = W.QGridLayout(self.fields)
@@ -317,8 +325,9 @@ class CircuitWindow(W.QMainWindow):
         self.seed.setRange(-2**31, 2**31 - 1)
         self.top.setRange(1, WID_LEADERS)
         self.shots_label = label("Shots")
+        self.seed_label = label("Seed")
         for i, (caption, widget, value) in enumerate([
-                (self.shots_label, self.shots, 1024), (label("Seed"), self.seed, 42),
+                (self.shots_label, self.shots, 1024), (self.seed_label, self.seed, 42),
                 (label("Amplitudes"), self.top, WID_LEADERS)]):
             widget.setValue(value)
             widget.setMinimumWidth(72)
@@ -326,6 +335,16 @@ class CircuitWindow(W.QMainWindow):
             fields.setColumnStretch(i, 1)
             fields.addWidget(caption, 0, i)
             fields.addWidget(widget, 1, i)
+        self.y_label = label("y bits  ·  q[0] is the low bit")
+        self.y_bits = W.QSpinBox()
+        self.y_bits.setRange(0, 2**31 - 1)
+        self.y_bits.setSpecialValueText("Auto")
+        self.y_bits.setToolTip("Auto assumes 2b y wires, b work wires and b + 2 scratch wires. "
+                               "Set a width to fix the next wire to 1 and all later wires to 0.")
+        fields.addWidget(self.y_label, 0, 0, 1, 2)
+        fields.addWidget(self.y_bits, 1, 0, 1, 2)
+        self.y_label.hide()
+        self.y_bits.hide()
         self.words = W.QLineEdit()
         self.words.setPlaceholderText("Full bitstrings, e.g. 00, 11")
         self.words.hide()
@@ -424,13 +443,22 @@ class CircuitWindow(W.QMainWindow):
         self.status.setText(name + " copied")
 
     def copy_amplitudes(self):
-        values = self.table.model().values
-        W.QApplication.clipboard().setText("\n".join(f"{word}\t{amp}" for word, amp in values.items()))
+        model = self.table.model()
+        if model.y_bits is None:
+            lines = (f"{word}\t{amp}" for word, amp in model.values.items())
+        else:
+            lines = (f"{int(word[:model.y_bits][::-1], 2)}\t{abs(amp)}\t{amp}\t{word}"
+                     for word, amp in model.values.items())
+        W.QApplication.clipboard().setText("\n".join(lines))
         self.status.setText("Amplitudes copied")
 
     def change_mode(self, mode):
         self.fields.setVisible(mode != 2)
         self.words.setVisible(mode == 2)
+        for widget in (self.shots_label, self.shots, self.seed_label, self.seed, self.trace):
+            widget.setVisible(mode != 3)
+        self.y_label.setVisible(mode == 3)
+        self.y_bits.setVisible(mode == 3)
         self.shots_label.setText("Draws" if mode == 1 else "Shots")
         self.reset()
 
@@ -438,7 +466,8 @@ class CircuitWindow(W.QMainWindow):
         prefix = self.editor.document().firstBlock().text().lstrip()[:10].lower()
         self.step_button.setEnabled(not prefix.startswith("0x"))
         self.vault_button.setEnabled(not prefix.startswith("0x") or
-                                     prefix in ("0x57494404", "0x5749440c", "0x5749440e", "0x5749440f"))
+                                     prefix in ("0x57494404", "0x5749440c", "0x5749440e", "0x5749440f",
+                                                "0x57494410"))
 
     def reset(self):
         self.manual_step = 0
@@ -459,16 +488,22 @@ class CircuitWindow(W.QMainWindow):
         self.status.setText("Ready")
         self.show_results(None)
 
-    def show_results(self, result):
+    def show_results(self, result, *, clock=False):
         old = self.table.model()
         model = Results(result, self.table) if result is not None else None
         self.table.setModel(model)
+        self.table.verticalHeader().setVisible(clock and result is not None and not result.requested)
         if old is not None:
             old.deleteLater()
         if model is None:
             return
+        if not model.words:
+            self.summary.setText("No nonzero amplitudes with x = 1 and clean scratch wires")
+            return
         width = len(model.words[0])
         details = [_quantity(width, "qubit")]
+        if result.y_bits is not None:
+            details.append(f"{result.y_bits} y bits  ·  x = 1")
         if result.overlap:
             details.append("Overlap only")
         elif result.shots:
@@ -480,14 +515,14 @@ class CircuitWindow(W.QMainWindow):
             details.append(_quantity(len(model.values), "amplitude"))
         if result.projected:
             details.append("Estimated")
-        if self.job and self.job[2]:
+        if self.job and self.job[2] and not clock:
             details.insert(0, "Jump")
             if self.live is not None:
                 derived = self.live.derived | (model.values.keys() - self.live.amplitudes.keys())
                 count = len(derived.intersection(model.values))
                 if count:
                     details.append(f"{count:,} derived from slots")
-            if self.position is not None and self.position != self.record:
+            if self.position is not None:
                 state = read_integer(self.position)
                 if isinstance(state, NetworkState) and not self.job[1]["bitstrings"]:
                     details.append(f"Fixed positions 0–{len(model.values)-1}")
@@ -522,8 +557,13 @@ class CircuitWindow(W.QMainWindow):
         previous = self.manual_step
         self.reset()
         mode = self.mode.currentIndex()
+        if mode == 3 and not clock_action:
+            # All final-read buttons use the same conditioned ranking.
+            clock_action, jump = "vault", False
         options = dict(top=self.top.value(), top_only=jump or bool(clock_action) or mode == 1,
                        bitstrings=self.words.text() if mode == 2 else None)
+        if mode == 3:
+            options["y_bits"] = self.y_bits.value() or "auto"
         if not jump and not clock_action:
             options.update(shots=self.shots.value(), seed=self.seed.value())
         self.job = self.editor.toPlainText(), options, jump, jump and self.trace.isChecked()
@@ -538,13 +578,15 @@ class CircuitWindow(W.QMainWindow):
                 except ValueError:
                     self.finish("Invalid integer", "Expected a hexadecimal Wid integer.")
                     return
-            elif (cached is not None and source == cached[0] and options["bitstrings"] == cached[1]
-                  and options["top"] <= cached[2]):
+            elif (cached is not None and source == cached[0]
+                  and (options["bitstrings"], options.get("y_bits")) == cached[1]
+                  and (options["bitstrings"] or options["top"] <= cached[2])):
                 raw = cached[3]
             if raw:
                 try:
                     words = options["bitstrings"]
-                    stored = vault_readout(raw, WID_LEADERS if words else options["top"])
+                    stored = vault_readout(raw, options["top"], automatic=not saved and not words,
+                                           y_bits=options.get("y_bits"))
                     if stored is not None:
                         record, coordinate, tick = stored
                         if not saved:
@@ -590,7 +632,7 @@ class CircuitWindow(W.QMainWindow):
         self.jump_button.setEnabled(False)
         self.run_button.setChecked(True)
         self.run_button.setText("Stop")
-        self.summary.setText("Wid vault  ·  Advancing to the final gate…" if clock_action == "vault" else
+        self.summary.setText("Wid vault  ·  Seeking endpoint…" if clock_action == "vault" else
                              "Advancing the circuit clock…" if clock_action else
                              "Reading oracle inputs…" if jump else "Evaluating circuit…")
         self.timer.start()
@@ -610,16 +652,22 @@ class CircuitWindow(W.QMainWindow):
                                    else "Replayed saved amplitudes")
         self.copy_slots.setEnabled(True)
         self.copy_slots.setText("Copy integer" if finished else "Copy step")
-        self.copy_amps.setEnabled(True)
         result = read_run(record)
+        self.copy_amps.setEnabled(bool(result.amplitudes))
+        self.show_results(result, clock=True)
         if finished:
             self.record = record
-        self.show_results(result)
-        if finished:
             self.copy_record.setEnabled(True)
         label = "Final amplitudes" if finished else "Intermediate amplitudes"
+        if result.y_bits is not None:
+            label += f"  ·  {result.y_bits} y bits  ·  x = 1"
+            if not result.amplitudes:
+                label += "  ·  No nonzero amplitudes"
         if finished and result.requested and not self.job[1]["bitstrings"]:
-            label = "Final amplitudes  ·  Selected positions"
+            if all(int(word, 2) == i for i, word in enumerate(result.amplitudes)):
+                label += f"  ·  Fixed positions 0–{len(result.amplitudes)-1}"
+            else:
+                label += "  ·  Selected positions"
         if tick is not None:
             label += f"  ·  After {_quantity(tick, 'gate')}"
         self.summary.setText(label)
@@ -637,15 +685,22 @@ class CircuitWindow(W.QMainWindow):
                 return
             if kind == "address":
                 self.show_address(value)
+            elif kind == "vault_address":
+                self.summary.setText("Wid vault  ·  Endpoint reached")
+                self.activity.setText("Reading circuit operations…")
+                self.activity.show()
             elif kind == "vault":
                 self.activity.setText(f"Wid vault  ·  Clock at gate {value:,}  ·  Resolving output slots…")
                 self.activity.show()
+            elif kind == "vault_result":
+                record, coordinate, tick = value
+                options = self.job[1]
+                selection = options["bitstrings"], options.get("y_bits")
+                self.last_vault = self.job[0], selection, options["top"], record, coordinate, tick
+                self.show_clock(record, record, True, coordinate, tick)
+                return
             elif kind == "manual":
-                raw, record, finished, coordinate, tick = value
-                if finished and raw == record:
-                    options = self.job[1]
-                    self.last_vault = self.job[0], options["bitstrings"], options["top"], raw, coordinate, tick
-                self.show_clock(raw, record, finished, coordinate, tick)
+                self.show_clock(*value)
                 return
             elif kind == "gates":
                 if self.table.model() is None:

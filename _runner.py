@@ -3,36 +3,47 @@
 from time import monotonic
 
 from .quantum import (NetworkState, WidOracle, encode_run, jump_record, read_integer, read_position,
-                      read_run, read_slots, select_amplitudes, WID_LEADERS)
-from .quantum.wid_network import NETWORK
-from .quantum.wid_register import _RANKED, _SELECTED, _tag, _word_record
-from .quantum.wid_integer import vault_fields
+                      read_run, read_slots, select_amplitudes)
+from .quantum.wid_register import _SELECTED, _VAULT_RECORDS, _ranked_fields, _tag, _word_record
+from .quantum.wid_integer import INTEGER, vault_fields
+from .quantum.wid_network import fixed_words
+from .quantum.wid_step import y_width
 
 
 def _clock_readout(state, options):
-    if state.vault_record is not None:
-        return state.vault_record
     if options["bitstrings"]:
         return select_amplitudes(state.register, options["bitstrings"])
-    rows = list(state.iter_amplitudes(limit=options["top"]))
-    return _word_record(state.qubits, rows, requested=False)
+    width = options.get("y_bits", state.y_bits)
+    if width == "auto" and state.y_bits is not None:
+        width = state.y_bits
+    width = y_width(state.qubits, width)
+    if state.vault_record is not None and width == state.y_bits:
+        return state.vault_record
+    rows = list(state.iter_amplitudes(limit=options["top"], y_bits=width))
+    return _word_record(state.qubits, rows, requested=False, y_bits=width)
 
 
-def vault_readout(register, limit):
+def vault_readout(register, limit, *, automatic=False, y_bits=None):
     """Result records contain just the rows. Legacy integers also saved the clock."""
     tag = _tag(register)
-    if tag in (_RANKED, _SELECTED):
+    if tag in _VAULT_RECORDS:
         record, coordinate, step = register, None, None
+    elif y_bits is not None:
+        if tag == INTEGER:
+            return None  # The worker can rank the full branch table.
+        raise ValueError("Use the original circuit, a full step or a saved y ranking.")
     else:
         fields = vault_fields(register)
         if fields is None:
             return None
         record, coordinate, step = fields
-    if limit < WID_LEADERS or tag in (_RANKED, _SELECTED):
+    n, count, _, _, width = _ranked_fields(record, with_y=True)
+    if y_bits is not None and (width is None or (y_bits != "auto" and width != y_width(n, y_bits))):
+        raise ValueError("This record lacks the requested y ranking. Use the circuit or a full step.")
+    if count > limit and (automatic or _tag(record) != _SELECTED):
         from .quantum import read_top
         rows = read_top(record, limit=limit)
-        if limit < WID_LEADERS:
-            record = _word_record(len(next(iter(rows))), list(rows.items()), requested=tag in (NETWORK, _SELECTED))
+        record = _word_record(n, list(rows.items()), requested=_tag(record) == _SELECTED, y_bits=width)
     return record, coordinate, step
 
 
@@ -119,7 +130,7 @@ def evaluate(pipe, source, options, jump_only, trace=False):
     if source.lstrip().lower().startswith("0x"):
         value = int(source, 16)
         if jump_only and not options["bitstrings"]:
-            stored = vault_readout(value, options["top"])
+            stored = vault_readout(value, options["top"], y_bits=options.get("y_bits"))
             if stored is not None:
                 record, coordinate, _ = stored
                 if coordinate is not None:
@@ -131,6 +142,11 @@ def evaluate(pipe, source, options, jump_only, trace=False):
         except ValueError:
             if not jump_only:
                 raise
+            if _tag(value) == INTEGER:
+                state = read_integer(value)
+                address(state.address)
+                pipe.send(("position", value))
+                return _clock_readout(state, options)
             try:
                 live = read_slots(value)
             except ValueError:
@@ -143,7 +159,7 @@ def evaluate(pipe, source, options, jump_only, trace=False):
                 words = options["bitstrings"]
                 if not words:
                     if isinstance(state, NetworkState):
-                        words = [format(i, f"0{state.qubits}b") for i in range(options["top"])]
+                        words = fixed_words(state.qubits, options["top"])
                     else:
                         words = [word for word, _ in state.leaders(options["top"])]
                 return select_amplitudes(value, words)
@@ -173,18 +189,23 @@ def serve(pipe):
                 if len(request) == 6:
                     source, options, _, _, action, previous = request
                     if not previous or live_key != (source, options):
-                        live = WidOracle.submit(encode_run(source, **options)).circuit_clock()
+                        settings = options.copy()
+                        width = settings.pop("y_bits", None)
+                        live = WidOracle.submit(encode_run(source, **settings)).circuit_clock(y_bits=width)
                         live_key = source, options
                         previous = 0
-                    if live is None or live.state.step != previous:
+                    if live is None or (previous and live.state.step != previous):
                         raise ValueError("The circuit clock was reset. Start from the input again.")
                     if action == "vault":
-                        state = live.vault(progress=lambda tick: pipe.send(("vault", tick)))
-                    else:
-                        try:
-                            state = live.step()
-                        except StopIteration:
-                            state = live.state
+                        state = live.vault(on_address=lambda _: pipe.send(("vault_address", None)),
+                                           progress=lambda tick: pipe.send(("vault", tick)))
+                        pipe.send(("vault_result", (state.register, state.amplitude_coordinate, state.step)))
+                        live = live_key = None
+                        continue
+                    try:
+                        state = live.step()
+                    except StopIteration:
+                        state = live.state
                     record = _clock_readout(state, options)
                     pipe.send(("manual", (state.register, record, live.finished,
                                           state.amplitude_coordinate, state.step)))

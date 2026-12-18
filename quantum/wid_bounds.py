@@ -36,6 +36,86 @@ def _angle(name, args):
     return units if units * (tau/_TURN) == angle else None
 
 
+def basis_output(gates, *, progress=None):
+    """Follow a product of bits and equal-weight phase states to a single word.
+
+    A wire stores 0, 1, or TURN | t for (|0> + exp(i*t)|1>)/sqrt(2),
+    with t measured in integer turn units. Never round a phase to decide
+    a bit. A coupling of two unresolved wires needs the joint readout.
+    """
+    wires = {}
+    phase = 0
+    for i, (name, qs, args) in enumerate(gates):
+        if progress and i % 1024 == 0:
+            progress("gates", i, 0, i, 0)
+        if name in ("ID", "I"):
+            continue
+        q = qs[-1]
+        value = wires.get(q, 0)
+        if name == "H":
+            if value < _TURN:
+                wires[q] = _TURN | (value * _HALF)
+            elif value & (_HALF-1):
+                return None
+            else:
+                wires[q] = (value & _MASK) // _HALF
+        elif name in _DIAGONAL:
+            if not value:
+                continue
+            if len(qs) == 2:
+                a = qs[0]
+                other = wires.get(a, 0)
+                if not other:
+                    continue
+                if other >= _TURN:
+                    if value >= _TURN:
+                        return None
+                    q, value = a, other
+            angle = _angle(name, args)
+            if angle is None:
+                return None
+            if value == 1:
+                phase = (phase + angle) & _MASK
+            else:
+                wires[q] = _TURN | ((value + angle) & _MASK)
+        elif name in ("X", "CX", "CCX", "SWAP", "CSWAP"):
+            swap = name in ("SWAP", "CSWAP")
+            controls = qs[:-2] if swap else qs[:-1]
+            if any(not wires.get(c, 0) for c in controls):
+                continue
+            if any(wires[c] != 1 for c in controls):
+                return None
+            if swap:
+                a = qs[-2]
+                wires[a], wires[q] = value, wires.get(a, 0)
+            elif value < _TURN:
+                wires[q] = value ^ 1
+            else:
+                # X exchanges the two entries, moving the old relative
+                # phase onto the entire product and reversing its sign.
+                phase = (phase + value) & _MASK
+                wires[q] = _TURN | (-value & _MASK)
+        else:
+            return None
+    if any(value >= _TURN for value in wires.values()):
+        return None
+    return wires, complex(_cis(phase)) if phase else 1+0j
+
+
+def basis_rows(n, output, words=None, suffix=None):
+    """Read the unique occupied word or its requested projection."""
+    wires, amp = output
+    label = bytearray(b"0"*n)
+    for q, value in wires.items():
+        label[q] += value
+    word = label.decode("ascii")
+    if words is not None:
+        return [(w, amp if w == word else 0j) for w in words]
+    if suffix is not None and not word.endswith(suffix):
+        return []
+    return [(word, amp)]
+
+
 def _plan(n, gates):
     """Track wire permutations and the last use of each read-only control."""
     perm = list(range(n))
@@ -50,13 +130,11 @@ def _plan(n, gates):
                 changes[perm[q]].append(i)
         elif name not in _DIAGONAL and name not in ("I", "ID"):
             return None
-    close = {}
-    for q, times in enumerate(changes):
-        if len(times) == 2 and all(gates[t][0] == "H" for t in times):
-            close[q] = times[-1]
+    close = {q: times[-1] for q, times in enumerate(changes)
+             if len(times) == 2 and all(gates[t][0] == "H" for t in times)}
     if not close:
         return None
-    return perm, close
+    return perm, {q: changes[q][0] for q in close}, close
 
 
 def _merge(values, counts, phases, selected):
@@ -77,8 +155,7 @@ def _merge(values, counts, phases, selected):
         # merged terms see the same inputs. Never round a near tie up.
         merged = phases[indices].copy()
         different = np.zeros_like(merged, dtype=bool)
-        np.logical_or.at(different, inverse,
-                         phases != merged[inverse])
+        np.logical_or.at(different, inverse, phases != merged[inverse])
         merged[different] = -1
     return [v[indices] for v in values], total, merged
 
@@ -90,13 +167,16 @@ def _cis(turns):
                     np.exp((tau*1j/_TURN)*angle))
 
 
-def bounded_rows(n, gates, words, limit, budget):
+def bounded_rows(n, gates, words, limit, budget, *, suffix=None):
     """Return only proven leaders, or None if the bound cannot settle the ranks."""
     plan = _plan(n, gates)
     if plan is None:
         return None
-    perm, close = plan
+    perm, opened, close = plan
     selected = words is not None
+    # perm maps each physical output position to the wire followed by
+    # the contraction. Apply the condition after all swaps.
+    fixed = {} if not suffix else dict(zip(perm[n-len(suffix):], map(int, suffix)))
     # Leave up to four output bits open in the same contraction. The
     # bound applies to all assignments, including every unopened bit.
     if selected:
@@ -105,9 +185,12 @@ def bounded_rows(n, gates, words, limit, budget):
         for i, q in enumerate(perm):
             outputs[q] = np.array([int(w[i]) for w in words], np.int64)
     else:
-        free = sorted(close, key=close.get, reverse=True)[:(WID_LEADERS-1).bit_length()]
+        free = sorted((q for q in close if q not in fixed),
+                      key=close.get, reverse=True)[:(WID_LEADERS-1).bit_length()]
         size = 1 << len(free)
         outputs = [np.zeros(size, np.int64) for _ in range(n)]
+        for q, bit in fixed.items():
+            outputs[q].fill(bit)
         for i, q in enumerate(free):
             outputs[q] = (np.arange(size, dtype=np.int64) >> i) & 1
 
@@ -128,6 +211,8 @@ def bounded_rows(n, gates, words, limit, budget):
                 continue
             if name not in _DIAGONAL or not all(q in close for q in qs):
                 return None
+            if any(i < opened[q] for q in qs):
+                continue  # The other operand is still fixed at zero.
             angle = _angle(name, args)
             if angle is None:
                 return None
@@ -170,6 +255,8 @@ def bounded_rows(n, gates, words, limit, budget):
         values = [np.tile(v, 2) for v in values]
         counts = np.tile(counts, 2)
         phases = np.tile(phases, (2, 1))
+        if selected:
+            phases *= .5
         values[q][:length] = 0
         rotate(values[q][:, None])
         values[q][length:] = 1
@@ -246,10 +333,18 @@ def bounded_rows(n, gates, words, limit, budget):
         for q, v in enumerate(values):
             if q not in close:
                 phases *= v[:, None] == outputs[q]
-        return list(zip(words, phases.sum(axis=0) / float(scale)))
+        return list(zip(words, phases.sum(axis=0)))
 
     # Unopened labels cannot beat the largest possible aligned sum.
     # Resolve ties in word order within the block of certified maxima.
+    if fixed:
+        keep = np.ones(len(counts), dtype=bool)
+        for q, bit in fixed.items():
+            if q not in close:
+                keep &= values[q] == bit
+        if not keep.any():
+            return []
+        counts = np.where(keep, counts, 0)
     maximum = int(max(counts))
     aligned = (counts[:, None] == maximum) & (phases >= 0)
     if np.count_nonzero(aligned) < limit:
@@ -261,4 +356,6 @@ def bounded_rows(n, gates, words, limit, budget):
             yield word, phases[row, slot]
 
     magnitude = ratio(maximum, 0, scale)
-    return [(word, magnitude*complex(_cis(phase))) for word, phase in nsmallest(limit, winners())]
+    key = None if suffix is None else lambda item: item[0][::-1]
+    return [(word, magnitude*complex(_cis(phase)))
+            for word, phase in nsmallest(limit, winners(), key=key)]

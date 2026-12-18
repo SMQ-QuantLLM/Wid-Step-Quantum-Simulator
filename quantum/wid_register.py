@@ -23,8 +23,8 @@ from .qasm import (QASMExpansionError, _LazyInstructions, _is_qasm3, _primitive_
                    circuit_from_qasm)
 from ..clock import advance, wid_jump as _jump
 from .wid_integer import CircuitClock, INTEGER, IntegerState, VaultState, integer_oracle, vault_fields
-from .wid_network import NETWORK, NetworkState, build_network
-from .wid_step import AmplitudeClock, clocked, instructions
+from .wid_network import NETWORK, NETWORK_QUBITS, NetworkState, build_network, fixed_words
+from .wid_step import AmplitudeClock, clocked, instructions, y_width
 from .wid_slots import LIVE, AmplitudeSlots, FromSlot, read_slots
 from .wid_precision import (PROMOTE, SCALE_BITS, WIDE_BYTES, Product, amplitudes,
                             coefficient_layout, decode_coefficients, encode_coefficients,
@@ -42,10 +42,13 @@ _HALF_RANKED = b"WID\x09"
 _HALF_RANKED_SHOTS = b"WID\x0a"
 _OVERLAP = b"WID\x0b"  # mask of |+> wires and a single complex overlap
 _SELECTED = b"WID\x0c"  # exact amplitudes in request order, including zeros
-_RANKINGS = (_RANKED, _PROJECTED_RANKED, _HALF_RANKED, _SELECTED)
+_Y_RANKED = b"WID\x10"  # ranked y, x=1, all remaining wires zero
+_VAULT_RECORDS = (_RANKED, _SELECTED, _Y_RANKED)
+_RANKINGS = _VAULT_RECORDS + (_PROJECTED_RANKED, _HALF_RANKED)
 _ARCHIVES = (_RANKED_SHOTS, _PROJECTED_RANKED_SHOTS, _HALF_RANKED_SHOTS)
 _RECORDS = (_END, _PROJECTED_END, _OVERLAP) + _RANKINGS + _ARCHIVES
 _LAYOUT = struct.Struct(">QQ")  # input byte length, qubits
+_Y_LAYOUT = struct.Struct(">QQQ")  # qubits, count with precision flag, y bits
 _ARCHIVE_LAYOUT = struct.Struct(">QQQ")  # input byte length, qubits, ranked rows
 
 
@@ -63,6 +66,7 @@ class WidResult:
     probable_half: bool = False
     overlap: tuple[str, wide.mpc] | None = None
     requested: bool = False
+    y_bits: int | None = None
 
     @property
     def top_only(self):
@@ -201,8 +205,9 @@ def _tag(register):
 def read_integer(register):
     """Reopen a raw snapshot or an output-only integer without decoding QASM."""
     tag = _tag(index(register))
-    if tag in (_RANKED, _SELECTED):
-        return VaultState(register, _ranked_fields(register)[0])
+    if tag in _VAULT_RECORDS:
+        n, _, _, _, width = _ranked_fields(register, with_y=True)
+        return VaultState(register, n, y_bits=width)
     return NetworkState(register) if tag == NETWORK else IntegerState(register)
 
 
@@ -296,19 +301,23 @@ class WidOracle:
             raise ValueError("Wid Step workspace must be positive")
         return self._write_positions(size, progress, on_position, trace)
 
-    def circuit_clock(self, *, workspace_mib=None):
-        """Open the same integer circuit at its input, ready for step()."""
+    def circuit_clock(self, *, workspace_mib=None, y_bits=None):
+        """Open a clock. Supply y_bits to rank y with x=1 and clean scratch wires."""
         size = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
         if size < 1:
             raise ValueError("Wid Step workspace must be positive")
         source = self.at_tick(0).register
-        return CircuitClock(self.qubits, self._operations(source, size), source, size << 20)
+        # Opening a clock must not compile the program before Vault can seek.
+        return CircuitClock(None, None, source, size << 20, y_bits=y_bits)
 
     @staticmethod
-    def _operations(source, size):
+    def _operations(source, size, *, y_bits=None):
         from .qasm import gate_reader
 
-        text = _request(source)[0].removeprefix("\ufeff")
+        text, _, _, _, _, words = _request(source, with_words=True)
+        if y_bits is not None and words is not None:
+            raise ValueError("Choose either explicit words or a y ranking.")
+        text = text.removeprefix("\ufeff")
         if _is_qasm3(text):
             from .qasm3 import indexed_reader, wid_gates
             return indexed_reader(text, size) or partial(wid_gates, text, size)
@@ -319,7 +328,7 @@ class WidOracle:
         source = self.at_tick(0).register
         if operations is None:
             operations = self._operations(source, size)
-        if self.qubits >= 24:
+        if self.qubits >= NETWORK_QUBITS:
             network = build_network(self.qubits, operations, source, size << 20, on_position, trace,
                                     project=project)
             if network is not None:
@@ -337,11 +346,25 @@ class WidOracle:
         size = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
         if size < 1:
             raise ValueError("Wid Step workspace must be a positive number of MiB")
-        _check(self.slots * ((self.qubits + 7)//8 + WIDE_BYTES + 1), size << 20)
         if address is None:
             address = self.at_tick(-1).address
-        slots = AmplitudeSlots(self.qubits, self.slots, self.input_bits, address, on_update)
         text, _, _, top, _, words = _request(self.register, with_words=True)
+        if oracle is None and (on_position is None or not trace):
+            basis = _basis_source(text, self.register, size, progress)
+            if basis is not None:
+                n, output = basis
+                from .wid_bounds import basis_rows
+                if words is not None:
+                    words = _bitstrings(words, n)
+                count = len(words) if words else min(top, WID_LEADERS, 1 << min(n, 4))
+                _check(count * ((n + 7)//8 + WIDE_BYTES + 1), size << 20)
+                slots = AmplitudeSlots(n, count, self.input_bits, address, on_update)
+                slots.set_basis()
+                for i, (word, amp) in enumerate(basis_rows(n, output, words)):
+                    slots.put(i, word, amp)
+                return _seal_slots(slots, requested=words is not None)
+        _check(self.slots * ((self.qubits + 7)//8 + WIDE_BYTES + 1), size << 20)
+        slots = AmplitudeSlots(self.qubits, self.slots, self.input_bits, address, on_update)
 
         resolved = set()
 
@@ -351,7 +374,7 @@ class WidOracle:
             network = isinstance(state, NetworkState)
             fixed = network or words is not None
             count = slots.capacity if fixed else min(4, slots.capacity)
-            targets = words or [format(i, f"0{slots.n}b") for i in range(slots.capacity)]
+            targets = words or fixed_words(slots.n, slots.capacity)
             fields = slots if fixed else AmplitudeSlots(slots.n, slots.capacity, slots.clock_bits, address, None)
             preview = {}
             clock = self.register, self.input_bits, address
@@ -422,7 +445,7 @@ class WidOracle:
             return _seal_slots(slots, requested=True)
         indices = None
         if resolved:
-            labels = words or [format(i, f"0{slots.n}b") for i in range(slots.capacity)]
+            labels = words or fixed_words(slots.n, slots.capacity)
             indices = [i for i in range(slots.capacity) if i not in resolved]
             words = [labels[i] for i in indices]
         if network:
@@ -644,6 +667,8 @@ class WidOracle:
     def first_fields(self, position: int):
         """Read the leading ranked word and its complex slot from a Wid Step record."""
         rows, amplitudes = self.raw_fields(position)
+        if not rows:
+            raise ValueError("There are no nonzero amplitudes in this ranking.")
         stride = (self.qubits + 7) // 8
         word = int.from_bytes(rows[:stride], "big") >> (stride * 8 - self.qubits)
         slot = len(amplitudes) // (len(rows) // stride) if _tag(position) in _RANKINGS + _ARCHIVES else 16
@@ -989,6 +1014,34 @@ def _request(register, *, with_words=False):
     return fields + (words,) if with_words else fields
 
 
+def _basis_source(text, source, size, progress):
+    """Read flat sources with the same instruction stream as Vault.
+
+    Indexed loops and user-defined operators keep their existing compiled
+    readers. No full-program syntax tree is needed for literal calls.
+    """
+    from .wid_bounds import basis_output
+    from .wid_jump import _check
+
+    if "{" in text or "@" in text:
+        return None
+    text = text.removeprefix("\ufeff")
+    if _is_qasm3(text):
+        from .qasm3 import vault_gates
+        compiler, stream = vault_gates(text, size)
+    else:
+        from .qasm import gate_reader
+        compiler = None
+        text = _strip_qasm_comments(text)
+        stream = gate_reader(text)()
+    output = basis_output(clocked(stream, source, size << 20), progress=progress)
+    if output is None:
+        return None
+    n = compiler.n if compiler is not None else _qasm2_width(text)
+    _check(n, size << 20)
+    return n, output
+
+
 def _direct_product(text, workspace_mib, rank_only, *, lookup=False, progress=None):
     """Read compact loop components or walk a chain twice from its source."""
     from .wid_jump import _OracleGroup, _WORKING_TERMS, _ROW_BYTES, WID_LEADERS, _local_unitary
@@ -1289,10 +1342,23 @@ def _requested_record(qasm, words, source, workspace_mib, jump_only, progress, s
     return _ranked_record(n, bytes(packed), amplitudes(values), requested=True)
 
 
+def _leader_record(n, operations, limit, window, slots, *, progress=None, allow_ties=True,
+                   allow_dense=False):
+    """Share Jump's source ranking and slot layout with a clock already at its endpoint."""
+    from .wid_leaders import source_leaders
+
+    result = source_leaders(n, operations, limit, window, progress, allow_ties=allow_ties,
+                            allow_dense=allow_dense, slots=slots)
+    if result is None:
+        return None
+    bits, values = result
+    return _ranked_record(n, np.packbits(bits, axis=1).tobytes(), values, slots=slots)
+
+
 def _source_top(text, size_mib, top, jump_only, progress, *, estimate=None, general=False, slots=None,
                 operations=None, source=None):
     from .wid_jump import _WORKING_TERMS, WID_LEADERS, _stream_window
-    from .wid_leaders import macro_reader, source_leaders, streamed_paths
+    from .wid_leaders import macro_reader, streamed_paths
 
     indexed = _is_qasm3(text)
     if indexed:
@@ -1316,22 +1382,16 @@ def _source_top(text, size_mib, top, jump_only, progress, *, estimate=None, gene
     if source is not None:
         reader = operations
         operations = lambda: clocked(reader(), source, size_mib << 20)
-    result = source_leaders(n, operations, min(top, WID_LEADERS),
-                            _stream_window(size_mib << 20), progress,
-                            allow_ties=jump_only or indexed or "{" in text, allow_dense=not jump_only,
-                            slots=slots)
-    if result is None and estimate is not None and n * (1024 + n) <= (size_mib << 20):
+    record = _leader_record(n, operations, min(top, WID_LEADERS), _stream_window(size_mib << 20),
+                            slots, progress=progress, allow_ties=jump_only or indexed or "{" in text,
+                            allow_dense=not jump_only)
+    if record is None and estimate is not None and n * (1024 + n) <= (size_mib << 20):
         population = streamed_paths(n, operations, progress)
         if population is not None:
             seed, draws = estimate
             rng = np.random.default_rng(seed % (1 << 64))
             record = _path_ranking(rng, tuple(range(n)), population, (), n, top, draws)
-            return _DirectRanking(record), n
-    if result is None:
-        return None
-    bits, values = result
-    packed = np.packbits(bits, axis=1).tobytes()
-    return _DirectRanking(_ranked_record(n, packed, values, slots=slots)), n
+    return (_DirectRanking(record), n) if record is not None else None
 
 
 def _program(register, workspace_mib, *, jump_only=False, progress=None, direct_top=False,
@@ -1340,6 +1400,24 @@ def _program(register, workspace_mib, *, jump_only=False, progress=None, direct_
     size_mib = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
     if size_mib < 1:
         raise ValueError("Wid Step workspace must be a positive number of MiB")
+    if direct_top:
+        basis = _basis_source(qasm, register, size_mib, progress)
+        if basis is not None:
+            from .wid_bounds import basis_rows
+            from .wid_jump import _OracleGroup
+
+            n, output = basis
+            if words is not None:
+                rows = basis_rows(n, output, _bitstrings(words, n))
+                circuit = _DirectRanking(_word_record(n, rows, requested=True))
+            elif not shots:
+                circuit = _DirectRanking(_word_record(n, basis_rows(n, output), requested=False))
+            else:
+                (word, amp), = basis_rows(n, output)
+                group = _OracleGroup.from_stream(None)
+                group._distribution([int(word, 2)], n, amplitudes([amp]))
+                circuit = _DirectProduct([(tuple(range(n)), group)])
+            return circuit, n, shots, seed, top, size_mib << 20, draws
     if words:
         record = _requested_record(qasm, words, register, size_mib, jump_only, progress)
         return _DirectRanking(record), len(words[0]), 0, seed, top, size_mib << 20, draws
@@ -1416,6 +1494,13 @@ def jump(circuit, *, top=None, bitstrings=None, workspace_mib=None, on_address=N
                              bitstrings=bitstrings)
     else:
         request = index(circuit)
+        if _tag(request) in _VAULT_RECORDS:
+            if bitstrings is None:
+                return read_top(request, limit=top)
+            values = _stored_words(read_top(request, limit=None), bitstrings)
+            if top is not None and index(top) < 1:
+                raise ValueError("Top states must be positive")
+            return dict(islice(values.items(), top))
         if _tag(request) in (INTEGER, NETWORK):
             fields = vault_fields(request)
             if fields is not None:
@@ -1848,9 +1933,13 @@ def _seal_slots(slots, *, requested=False, sort=False):
     return _word_record(slots.n, entries, requested=requested)
 
 
-def _word_record(n, entries, *, requested):
+def _word_record(n, entries, *, requested, y_bits=None):
     packed = b"".join((int(word, 2) << (-n % 8)).to_bytes((n+7)//8, "big") for word, _ in entries)
-    return _ranked_record(n, packed, amplitudes([amp for _, amp in entries]), requested=requested)
+    amps = amplitudes([amp for _, amp in entries])
+    if y_bits is not None:
+        field, values = encode_coefficients(amps)
+        return _pack(_Y_RANKED, _Y_LAYOUT.pack(n, field, y_width(n, y_bits)) + packed + values)
+    return _ranked_record(n, packed, amps, requested=requested)
 
 
 def _custom_amplitudes(output, words, slots):
@@ -1927,21 +2016,25 @@ def _archive_fields(register):
             int.from_bytes(data[-size:], "big"))
 
 
-def _ranked_fields(register):
+def _ranked_fields(register, *, with_y=False):
     tag = _tag(index(register))
     if tag in _ARCHIVES:
-        return _archive_fields(register)[1:5]
+        fields = _archive_fields(register)[1:5]
+        return fields + (None,) if with_y else fields
     if tag not in _RANKINGS:
         raise ValueError("Expected a ranked Wid record")
     data = _unpack(register, tag)
-    if len(data) < _LAYOUT.size:
+    layout = _Y_LAYOUT if tag == _Y_RANKED else _LAYOUT
+    if len(data) < layout.size:
         raise ValueError("Truncated Wid ranking")
-    n, field = _LAYOUT.unpack_from(data)
+    n, field, *extra = layout.unpack_from(data)
+    width = y_width(n, extra[0]) if extra else None
     count, slot = coefficient_layout(field)
-    stop = _LAYOUT.size + count * ((n + 7) // 8)
-    if not n or not count or stop + count * slot != len(data):
+    stop = layout.size + count * ((n + 7) // 8)
+    if not n or (not count and width is None) or stop + count * slot != len(data):
         raise ValueError("Invalid Wid ranking dimensions")
-    return n, count, data[_LAYOUT.size:stop], data[stop:]
+    fields = n, count, data[layout.size:stop], data[stop:]
+    return fields + (width,) if with_y else fields
 
 
 def read_top(register, limit=16):
@@ -1949,7 +2042,24 @@ def read_top(register, limit=16):
     fields = vault_fields(register)
     if fields is not None:
         register = fields[0]
+    elif _tag(index(register)) == INTEGER:
+        from .wid_jump import WID_LEADERS
+
+        state = IntegerState(register)
+        if state.rank_positions is None:
+            raise ValueError("This snapshot has no stored step ranks")
+        return state.read(limit=WID_LEADERS if limit is None else min(index(limit), WID_LEADERS))
     return _decode_ranking(*_ranked_fields(register), limit)
+
+
+def _stored_words(stored, bitstrings):
+    if not stored:
+        raise ValueError("All words are absent from this record. Supply the original circuit.")
+    words = _bitstrings(bitstrings, len(next(iter(stored))))
+    for word in words:
+        if word not in stored:
+            raise ValueError(f"Amplitude for {word} is absent from this record. Supply the original circuit.")
+    return {word: stored[word] for word in words}
 
 
 def select_amplitudes(register, bitstrings):
@@ -1962,7 +2072,7 @@ def select_amplitudes(register, bitstrings):
         live = read_slots(register)
         bitstrings = _bitstrings(bitstrings, live.qubits)
         stored = live.select(bitstrings)
-    elif tag in (_RANKED, _RANKED_SHOTS, _SELECTED):
+    elif tag in _VAULT_RECORDS or tag == _RANKED_SHOTS:
         # Modern archives store the coefficients separately from the shots.
         stored = read_top(register, limit=None)
     elif tag == _END:
@@ -1971,17 +2081,13 @@ def select_amplitudes(register, bitstrings):
         raise ValueError("This record contains estimates or an overlap. Supply the circuit for exact amplitudes.")
     else:
         raise ValueError("Expected a completed Wid record")
-    n = len(next(iter(stored)))
-    words = _bitstrings(bitstrings, n)
-    for word in words:
-        if word not in stored:
-            raise ValueError(f"Amplitude for {word} is absent from this record. Supply the original circuit.")
-    packed = b"".join((int(w, 2) << (-n % 8)).to_bytes((n+7)//8, "big") for w in words)
-    values = amplitudes([stored[w] for w in words])
-    return _ranked_record(n, packed, values, requested=True)
+    selected = _stored_words(stored, bitstrings)
+    return _word_record(len(next(iter(selected))), selected.items(), requested=True)
 
 
 def _decode_ranking(n, count, rows, amplitudes, limit=None):
+    if count == 0 and (limit is None or index(limit) > 0):
+        return {}
     k = count if limit is None else min(count, index(limit))
     if k < 1:
         raise ValueError("Top states must be positive")
@@ -2012,10 +2118,11 @@ def read_run(register: int) -> WidResult:
         value, = decode_coefficients(data[end:], 1, 1)
         return WidResult("", 0, 1, (), {}, {}, overlap=(ket, value))
     if tag in _RANKINGS:
-        amplitudes = read_top(register, limit=None)
+        n, count, rows, values, width = _ranked_fields(register, with_y=True)
+        amplitudes = _decode_ranking(n, count, rows, values)
         return WidResult("", 0, len(amplitudes), (), {}, amplitudes,
                          tag in (_PROJECTED_RANKED, _HALF_RANKED), tag == _HALF_RANKED,
-                         requested=tag == _SELECTED)
+                         requested=tag == _SELECTED, y_bits=width)
     if tag in _ARCHIVES:
         size, n, count, ranked, values, packed, clock = _archive_fields(register)
         start = advance(8 * size, clock, 1)

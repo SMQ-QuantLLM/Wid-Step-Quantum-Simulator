@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import operator
 import os
+import re
 import sys
 from collections import deque
 from dataclasses import dataclass, replace
@@ -499,7 +500,8 @@ def _prepare(text, *, declarations_only=False, workspace_mib=None, fold_repeats=
 
 def declared_qubits(text):
     """Resolve register widths without expanding gates or entering loops."""
-    return _prepare(text, declarations_only=True).n
+    width = _literal_width(text)
+    return width if width is not None else _prepare(text, declarations_only=True).n
 
 
 def _wire_matrix(ctx, name, args):
@@ -664,6 +666,141 @@ def _walk_gates(compiler, items, env, local=False, macro=None, *, periods=None):
             compiler.statements((node,), env, local=local)
 
 
+_SEPARATOR = re.compile(r'"[^"\n]*"|[;{}]')
+_REGISTER = re.compile(r"qubit\b\s*(?:\[\s*([0-9]+)\s*\])?\s*([A-Za-z_]\w*)\s*;")
+_NUMBER = r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+_OPERAND = r"[A-Za-z_]\w*\s*\[\s*[0-9]+\s*\]"
+_CALL = re.compile(rf"([A-Za-z_]\w*)(?:\s*\(\s*({_NUMBER}(?:\s*,\s*{_NUMBER})*)\s*\)\s*|\s+)"
+                   rf"({_OPERAND}(?:\s*,\s*{_OPERAND})*)\s*;")
+_HEADER = re.compile(r"OPENQASM\s+3(?:\.0)?\s*;")
+_INCLUDE = re.compile(r'include\s+"(?:stdgates|qelib1)\.inc"\s*;')
+
+
+@lru_cache(maxsize=1)
+def _literal_width(text):
+    """Read literal declarations without parsing the body of a flat program."""
+    from .qasm import _strip_qasm_comments
+
+    if "{" in text or "@" in text:
+        return None
+    source = _strip_qasm_comments(text) if "/" in text else text
+    statements = _statements(source)
+    if not _HEADER.fullmatch(next(statements, "")):
+        return None
+    registers = {}
+    for statement in statements:
+        if _INCLUDE.fullmatch(statement):
+            continue
+        declaration = _REGISTER.fullmatch(statement)
+        if not declaration:
+            break
+        width, name = declaration.groups()
+        if name in registers or not int(width or 1):
+            return None
+        registers[name] = int(width or 1)
+    # Late declarations and expression-based widths need the scoped reader.
+    if registers and source.count("qubit") == len(registers):
+        return sum(registers.values())
+    return None
+
+
+def _statements(text):
+    """Yield top-level instructions, keeping blocks and quoted strings intact."""
+    start = depth = 0
+    block = False
+    for match in _SEPARATOR.finditer(text):
+        token = match[0]
+        if token == "{":
+            depth += 1
+            continue
+        elif token == "}":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unexpected closing brace in OpenQASM 3")
+            if not block:  # A discrete index set can end inside a statement.
+                continue
+        elif token != ";":
+            continue
+        if depth:
+            block = True
+        else:
+            yield text[start:match.end()].strip()
+            start = match.end()
+            block = False
+    if depth:
+        raise ValueError("Unclosed block in OpenQASM 3")
+    tail = text[start:].strip()
+    if tail:
+        yield tail
+
+
+def vault_gates(text, workspace_mib):
+    """Decode instructions at the Vault endpoint without a program syntax tree."""
+    from .qasm import _strip_qasm_comments
+    from .wid_leaders import macro_reader
+
+    compiler = _Compiler(workspace_mib, streaming=True)
+    macro = macro_reader(compiler.registry)
+
+    def read():
+        source = _strip_qasm_comments(text) if "/" in text else text
+        statements = _statements(source)
+        if not _HEADER.fullmatch(next(statements, "")):
+            raise ValueError("Expected an OpenQASM 3 header")
+        calls = {}
+        for statement in statements:
+            gate = calls.get(statement)
+            if gate is not None:
+                yield gate
+                continue
+            if _INCLUDE.fullmatch(statement):
+                continue
+            declaration = _REGISTER.fullmatch(statement)
+            if declaration:
+                width, name = declaration.groups()
+                size = int(width or 1)
+                if not size or any(name in scope for scope in (
+                        compiler.wires, compiler.bits, compiler.constants, compiler.registry)):
+                    raise ValueError(f"Invalid qubit declaration {statement}")
+                compiler.qregs[name] = compiler.n, size
+                compiler.wires[name] = range(compiler.n, compiler.n + size)
+                compiler.n += size
+                continue
+
+            call = _CALL.fullmatch(statement)
+            if call and call[1] not in compiler.registry and call[1] not in ("cu", "gphase", "measure", "barrier"):
+                if compiler.measurements:
+                    raise ValueError("Only terminal measurements are supported")
+                name, args = _qasm_gate(call[1], call[2].split(",") if call[2] else ())
+                wires = []
+                for operand in call[3].split(","):
+                    reg, position = operand.strip()[:-1].split("[")
+                    register = compiler.wires.get(reg.strip())
+                    index = int(position)
+                    if register is None or index >= len(register):
+                        raise ValueError(f"Invalid qubit operand {operand}")
+                    wires.append(register[index])
+                if (len(wires) != GATE_SPECS[name][0] or len(set(wires)) != len(wires)
+                        or not all(map(math.isfinite, args))):
+                    raise ValueError(f"Invalid gate {statement}")
+                gate = calls[statement] = name, tuple(wires), tuple(args)
+                yield gate
+                continue
+
+            # Declarations, blocks, modifiers and expressions use the same
+            # scope and emission rules as manual steps. Never restart the source.
+            calls.clear()
+            try:
+                nodes = parse("OPENQASM 3.0;\n" + statement).statements
+            except QASM3ParsingError as exc:
+                raise ValueError(f"Invalid OpenQASM 3 statement {statement[:80]!r}") from exc
+            yield from _walk_gates(compiler, nodes, compiler.constants, macro=macro)
+        if not compiler.n:
+            raise ValueError("No qubits declared in OpenQASM 3 program")
+
+    return compiler, read()
+
+
 def wid_gates(text, workspace_mib):
     """Walk the static syntax tree without storing a resolved invocation list."""
     from .wid_leaders import macro_reader
@@ -705,6 +842,8 @@ def oversized_program(text, workspace_mib):
 
 def indexed_reader(text, workspace_mib, *, chain_only=False):
     """Prove loop periods once for all ranking passes over the same syntax."""
+    if not chain_only and _literal_width(text) is not None:
+        return lambda: vault_gates(text, workspace_mib)[1]
     nodes = _compile(text)
     scope = _Compiler(workspace_mib, streaming=True)
     periods = {}

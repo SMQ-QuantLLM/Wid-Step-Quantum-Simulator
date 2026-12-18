@@ -1,9 +1,10 @@
 """Clocked transfers between signed integer dependency slots."""
 
-from itertools import islice
+from itertools import groupby, islice
+from operator import index, itemgetter
 
 from ..clock import advance, step_fields
-from .wid_jump import _check, _coupled_inverse, _step_transitions, mpz
+from .wid_jump import WID_LEADERS, _check, _coupled_inverse, _step_transitions, mpz
 
 
 _BITS = 64
@@ -108,6 +109,120 @@ def step_row(weights, inputs, coordinate, bits, budget, *, inverse=_coupled_inve
     if endpoint is not None and address != endpoint & mask:
         raise ArithmeticError("Wid dependency clock does not match the request")
     return address, _read_row(digits, layout)
+
+
+def y_width(n, y_bits):
+    """Resolve the low y register after the circuit width becomes available."""
+    if y_bits is None:
+        return None
+    if y_bits == "auto":
+        # The supplied layout is y[2b], x[b], scratch[b+1], ancilla[1].
+        if n < 6 or (n-2) % 4:
+            raise ValueError("Set the number of y bits for this circuit (Auto expects 4b + 2 wires).")
+        return (n-2)//2
+    width = index(y_bits)
+    if not 0 < width < n:
+        raise ValueError("Leave at least one wire each for y and the work register.")
+    return width
+
+
+def work_suffix(n, y_bits):
+    """In q[0]-first order x=1 sets only the wire immediately after y."""
+    return None if y_bits is None else "1" + "0"*(n-y_bits-1)
+
+
+class StepRanks:
+    """Keep the strongest complete coefficients as a step's branches are written.
+
+    For edge e = a + ib and child weight w = x² + y², the new weight is
+    (a² + b²) w. Each edge preserves its child's order. Once interference
+    has been combined, the two outgoing branches have disjoint labels and
+    their first k entries suffice to fill the parent's first k positions.
+    """
+
+    def __init__(self, n, limit=WID_LEADERS, *, suffix=None):
+        self.n, self.limit = n, index(limit)
+        if self.limit < 1:
+            raise ValueError("Top states must be positive")
+        # A fixed suffix is a readout condition. It never removes a branch
+        # from the state that will be used as the input of the next gate.
+        self.suffix = suffix
+        self.free = n if suffix is None else n - len(suffix)
+        # Each entry is (squared magnitude, basis label, real, imaginary).
+        self.tables = [(self.free, [(1, 0, 1, 0)])]
+
+    def begin_step(self):
+        """Unchanged nodes keep their local ranks even when the root scale changes."""
+        previous = self.tables
+        self.tables = [previous[0]]
+        return previous
+
+    def _edge(self, edge, start, prefix):
+        a, b, child = edge
+        mass = a*a + b*b
+        if not mass:
+            return
+        wire, rows = self.tables[child]
+        if wire < start:
+            raise ValueError("Out-of-order Wid wire")
+        if wire == start:
+            for weight, code, x, y in rows:
+                yield mass*weight, prefix | code, a*x - b*y, a*y + b*x
+            return
+
+        # A skipped wire represents identical amplitudes. In y order the
+        # skipped bits are less significant than every bit in the child.
+        copies = 1 << min(wire - start, self.limit.bit_length())
+        if self.suffix is not None:
+            for weight, code, x, y in rows:
+                real, imag = a*x - b*y, a*y + b*x
+                for copy in range(copies):
+                    yield mass*weight, prefix | (copy << start) | code, real, imag
+            return
+        for weight, group in groupby(rows, key=itemgetter(0)):
+            tied = [(code, a*x - b*y, a*y + b*x) for _, code, x, y in group]
+            for copy in range(copies):
+                label = prefix | (copy << (self.n-wire))
+                for code, x, y in tied:
+                    yield mass*weight, label | code, x, y
+
+    def append(self, q, left, right):
+        if q >= self.free:
+            # All descendants here are fixed too. An omitted suffix wire
+            # has identical alternatives, so it contributes exactly once.
+            edge = right if self.suffix[q-self.free] == "1" else left
+            self.tables.append((self.free, list(self._edge(edge, self.free, 0))))
+            return
+        # A fixed zero wire with unit weight leaves every label and
+        # coefficient intact. Share the suffix table itself.
+        if right == (0, 0, 0) and left[:2] == (1, 0):
+            wire, rows = self.tables[left[2]]
+            if wire == q+1:
+                self.tables.append((q, rows))
+                return
+        zero = self._edge(left, q+1, 0)
+        shift = self.n-1-q if self.suffix is None else q
+        one = self._edge(right, q+1, 1 << shift)
+        # Ordinary labels use wire order. Within a fixed sector, ties
+        # compare the numeric y values, with q[0] least significant.
+        a, b = next(zero, None), next(one, None)
+        best = []
+        while len(best) < self.limit and (a is not None or b is not None):
+            if b is None or (a is not None and
+                             (a[0] > b[0] or (a[0] == b[0] and a[1] < b[1]))):
+                best.append(a)
+                a = next(zero, None)
+            else:
+                best.append(b)
+                b = next(one, None)
+        self.tables.append((q, best))
+
+    def finish(self, root):
+        for _, code, real, imag in islice(self._edge(root, 0, 0), self.limit):
+            if self.suffix is not None:
+                bits = format(code, f"0{self.free}b")[::-1] if self.free else ""
+                code = int(bits + self.suffix, 2)
+            yield code, real, imag
 
 
 class AmplitudeClock:

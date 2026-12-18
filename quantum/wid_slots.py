@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from operator import index
 import struct
 
-from .wid_jump import _positions
+from .wid_jump import WID_LEADERS, _positions
 from .wid_precision import PROMOTE, WIDE_BYTES, decode_coefficients, encode_coefficients, wide
 
 
@@ -172,6 +172,7 @@ class SlotSnapshot:
     entries: tuple
     derived: frozenset[str]
     _rule: _AffineRule | _PhaseRule | bytes | None
+    _field_bits: int = 0
 
     def select(self, words):
         """Read stored values or derive other words without re-opening the program."""
@@ -188,6 +189,11 @@ class SlotSnapshot:
                 continue
             if self._rule is None:
                 raise ValueError("Requested slot is still empty and no relation is available")
+            if self._rule == b"K":
+                if not any(known.values()):
+                    raise ValueError("The occupied basis word has not been published yet")
+                result[word] = 0j
+                continue
             if self._rule == b"P":
                 result[word] = _independent_value(word, known)
                 continue
@@ -215,7 +221,7 @@ class SlotSnapshot:
 
     @property
     def slot_bits(self):
-        return _stride(self.qubits)
+        return self._field_bits or _stride(self.qubits)
 
     @property
     def amplitudes(self):
@@ -223,11 +229,20 @@ class SlotSnapshot:
 
 
 def read_slots(register):
-    """Decode the live integer independently of the circuit or oracle."""
+    """Decode live output slots or the fixed ranks of a step snapshot."""
+    from .wid_integer import INTEGER, IntegerState
+
     register = index(register)
     size = (register.bit_length() + 7) // 8
     if register <= 0 or size < _HEADER.size:
         raise ValueError("Expected a live Wid integer")
+    if register >> (8*(size-4)) == int.from_bytes(INTEGER, "big"):
+        state = IntegerState(register)
+        if state.rank_positions is None:
+            raise ValueError("This snapshot has no stored step ranks")
+        entries = tuple(state.rank(i) for i in range(WID_LEADERS))
+        return SlotSnapshot(register, state.address, state.rank_positions.offset, state.qubits,
+                            entries, frozenset(), None, state.rank_positions.stride)
     data = memoryview(register.to_bytes(size, "big"))
     tag, n, count, clock = _HEADER.unpack_from(data)
     stride = _stride(n) // 8
@@ -252,8 +267,8 @@ def read_slots(register):
     payload = data[_HEADER.size:end]
     if not payload:
         rule = None
-    elif payload == b"P":
-        rule = b"P"
+    elif payload in (b"P", b"K"):
+        rule = bytes(payload)
     elif payload[:1] == b"A":
         rule = _AffineRule.unpack(payload[1:], n)
     elif payload[:1] == b"B":
@@ -288,6 +303,10 @@ class AmplitudeSlots:
 
     def set_product(self):
         self._set_rule(b"P")
+
+    def set_basis(self):
+        """Once the single occupied word is present, every other word is zero."""
+        self._set_rule(b"K")
 
     def set_phase(self, readout, bit):
         a, b = readout.values

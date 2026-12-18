@@ -18,6 +18,7 @@ from .wid_step import AmplitudeClock, instructions
 
 
 NETWORK = b"WID\x0f"
+NETWORK_QUBITS = 24
 _HEADER = struct.Struct(">4sQQQQ")  # tag, wires, fields per wire, clock bytes, gate step
 _FIELD = struct.Struct(">Q64s")     # link and role, preceding two-by-two gate product
 _BITS = 8 * _FIELD.size
@@ -79,6 +80,11 @@ def _layers(n, gates, budget):
     if 64 << width > budget:
         return None
     return max(map(len, ports))+1
+
+
+def fixed_words(n, limit):
+    """Jump's automatic output positions when there is no source ranking."""
+    return [format(i, f"0{n}b") for i in range(min(index(limit), 1 << n))]
 
 
 def selected_rows(n, gates, words, budget):
@@ -185,7 +191,7 @@ class NetworkState:
         """Yield completed output blocks while retaining the shared wire fields."""
         n = self.qubits
         if words is None:
-            words = [format(i, f"0{n}b") for i in range(min(index(limit), 1 << n))]
+            words = fixed_words(n, limit)
         if not words or any(len(w) != n or set(w) - {"0", "1"} for w in words):
             raise ValueError(f"Expected {n}-bit output positions")
         if self.vault_record is not None and not tail:

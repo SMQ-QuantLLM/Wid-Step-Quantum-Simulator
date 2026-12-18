@@ -4,10 +4,11 @@ from functools import lru_cache
 
 from .. import clock as wid_clock
 from .wid_integer import VaultState, _ONE, _ZERO, _Writer, _leaders, _times
-from .wid_jump import (WID_LEADERS, WidWorkspaceExceeded, _ROW_BYTES, _check,
-                       _connected_groups, _matrix)
+from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, _check, _connected_groups, _matrix
+from .wid_network import NETWORK_QUBITS, fixed_words, selected_rows
 from .wid_precision import PROMOTE, ratio, wide
-from .wid_step import AmplitudeClock
+from .wid_slots import AmplitudeSlots
+from .wid_step import AmplitudeClock, work_suffix, y_width
 
 
 def _gate(writer, operation, inputs):
@@ -99,7 +100,20 @@ def _column(state, writer):
             state.num, state.den)
 
 
-def _result(writer, column, words, limit):
+def _local_suffix(n, wires, suffix):
+    """Restrict a fixed suffix to a sorted subset of the output wires."""
+    if suffix is None:
+        return None
+    first = n - len(suffix)
+    return "".join(suffix[q-first] for q in wires if q >= first)
+
+
+def _missing_one(n, active, suffix):
+    return suffix and any(bit == "1" and q not in active
+                          for q, bit in enumerate(suffix, n-len(suffix)))
+
+
+def _result(writer, column, words, limit, suffix=None):
     """Reduce the reachable output edges directly. There is no terminal snapshot."""
     active, root, num, den = column
     n = writer.n // 2
@@ -116,6 +130,8 @@ def _result(writer, column, words, limit):
             yield word, ratio(edge[0]*num, edge[1]*num, den)
         return
 
+    if _missing_one(n, active, suffix):
+        return
     needed = set()
     pending = [root[2]]
     while pending:
@@ -142,14 +158,15 @@ def _result(writer, column, words, limit):
                     raise ArithmeticError("Unclosed input wire at the vault endpoint")
                 yield axes[axis], link(left), link(right)
 
-    for bits, parts in _leaders(len(axes), nodes(), link(root), num, den, limit):
+    fixed = _local_suffix(n, sorted(active), suffix)
+    for bits, parts in _leaders(len(axes), nodes(), link(root), num, den, limit, suffix=fixed):
         label = ["0"] * n
         for axis, i in axes.items():
             label[axis//2] = bits[i]
         yield "".join(label), ratio(*parts)
 
 
-def _branch_rows(n, state, gates, words, limit, budget):
+def _branch_rows(n, state, gates, words, limit, budget, suffix=None):
     from .wid_projection import _advance
 
     paused = state is not None and state.step
@@ -157,11 +174,7 @@ def _branch_rows(n, state, gates, words, limit, budget):
     for i, gate in enumerate(gates):
         gates[i] = gate, tuple(active[q] for q in gate[1])
         _advance(active, gate)
-    # A reduction row holds both the edges and up to 'limit' ranked
-    # candidates per shared position. Reserve their space up front.
-    row_bytes = min(budget, _ROW_BYTES)
-    per_node = 384 + (0 if words is not None else limit*(224 + (n+7)//8))
-    writer = _Writer(2*n, row_bytes*384//per_node)
+    writer = _Writer(2*n, budget)
 
     @lru_cache(maxsize=512)
     def leaf(description):
@@ -177,38 +190,51 @@ def _branch_rows(n, state, gates, words, limit, budget):
         mid = (begin + end)//2
         return compose(interval(mid, end), interval(begin, mid))
 
-    try:
-        column = interval(0, len(gates))
-        if paused:
-            column = _product(writer, column, _column(state, writer), vector=True)
-    except WidWorkspaceExceeded as exc:
-        if words is not None:
-            raise
-        raise WidWorkspaceExceeded(
-            f"Wid vault couldn't certify the top {limit} within the {row_bytes >> 20} MiB "
-            "row budget. Use Selected amplitudes for specific words."
-        ) from exc
-    return _result(writer, column, words, limit)
+    column = interval(0, len(gates))
+    if paused:
+        column = _product(writer, column, _column(state, writer), vector=True)
+    return _result(writer, column, words, limit, suffix)
 
 
-def _rows(n, state, gates, words, limit, budget):
+def _wide(n, budget):
+    """Prefer wire groups and networks at Jump's wide threshold or if a dense row won't fit."""
+    return n >= NETWORK_QUBITS or (16 << n) >= budget
+
+
+def _jump_record(n, gates, limit, target, budget):
+    """Use Jump's automatic readout on the gates addressed by the single Vault seek."""
+    from .wid_register import _leader_record, _word_record
+
+    slots = AmplitudeSlots(n, limit, AmplitudeClock.width, target, None)
+    ranked = _leader_record(n, lambda: iter(gates), limit, budget, slots)
+    if ranked is not None:
+        return ranked
+
+    # Jump reads fixed labels on a network with no source ranking. Keep
+    # its selection tag and order without constructing a network snapshot.
+    rows = selected_rows(n, gates, fixed_words(n, limit), budget)
+    if rows is not None:
+        return _word_record(n, list(rows), requested=True)
+    return None
+
+
+def _rows(n, state, gates, words, limit, budget, suffix=None):
     from .wid_bounds import bounded_rows
-    from .wid_network import selected_rows
 
     try:
-        rows = bounded_rows(n, gates, words, limit, min(budget, _ROW_BYTES))
+        rows = bounded_rows(n, gates, words, limit, budget, suffix=suffix)
     except WidWorkspaceExceeded:
         rows = None
-    if rows is None and words is not None:
+    if rows is None and words is not None and _wide(n, budget):
         rows = selected_rows(n, gates, words, budget)
     if rows is None:
         if state is not None:
             del gates[:state.step]
-        rows = _branch_rows(n, state, gates, words, limit, budget)
+        rows = _branch_rows(n, state, gates, words, limit, budget, suffix)
     return rows
 
 
-def _independent(n, groups, words, limit, budget):
+def _independent(n, groups, words, limit, budget, suffix=None):
     """Combine only the best k products across independent sets of wires.
 
     Every discarded prefix has k alternatives at least as strong for
@@ -233,59 +259,117 @@ def _independent(n, groups, words, limit, budget):
                 result[w] = multiply(result[w], values[label])
         return result.items()
 
+    if suffix and _missing_one(n, {q for wires, _ in groups for q in wires}, suffix):
+        return []
+    # Use numeric y order during every merge so tied prefixes survive
+    # truncation in the same order as they do in a single branch table.
     best = [(0, 1)]
     for wires, program in groups:
         local = []
-        for bits, amp in _rows(len(wires), None, program, None, limit, budget):
-            label = sum(1 << (n-1-q) for q, bit in zip(wires, bits) if bit == "1")
+        fixed = _local_suffix(n, wires, suffix)
+        for bits, amp in _rows(len(wires), None, program, None, limit, budget, fixed):
+            label = sum(1 << (n-1-q if suffix is None else q)
+                        for q, bit in zip(wires, bits) if bit == "1")
             local.append((label, amp))
+        if not local:
+            return []
         best = nsmallest(limit, ((x | y, multiply(a, b)) for x, a in best for y, b in local),
                          key=lambda item: (-abs(item[1]), item[0]))
+    if suffix is not None:
+        return [(format(code, f"0{n}b")[::-1], amp) for code, amp in best]
     return [(format(code, f"0{n}b"), amp) for code, amp in best]
 
 
-def vault(n, state, start, operations, source, budget, progress):
-    """Use the signed endpoint to select the interval and seal only its winners."""
+def vault(n, state, start, operations, source, budget, progress, *, finished=False, on_address=None,
+          y_bits=None):
+    """Seek the submitted integer before opening the circuit."""
+    from .wid_bounds import basis_output, basis_rows
     from .wid_register import _bitstrings, _request, _word_record
 
-    _, _, _, top, _, words = _request(source, with_words=True)
-    limit = min(WID_LEADERS, top)
-    if words is not None:
-        words = _bitstrings(words, n)
-        if len(words) > WID_LEADERS:
-            raise ValueError(f"Wid vault stores up to {WID_LEADERS} words. Use Jump for longer lists.")
+    width = (source.bit_length()+7) & ~7
+    endpoint = wid_clock.wid_jump(source, width=width)
+    request = (3 * endpoint) & ((1 << width) - 1)
+    if request != source:
+        raise ArithmeticError("Wid clock did not reach the request endpoint")
+    if on_address is not None:
+        on_address(endpoint)
 
+    text, _, _, top, _, words = _request(request, with_words=True)
+    if y_bits is not None and words is not None:
+        raise ValueError("Choose either explicit words or a y ranking.")
+    limit = min(WID_LEADERS, top)
     previous = state.step if state is not None else 0
     gates = []
-    for gate in operations():
-        _check((len(gates)+1)*384, budget)
-        gates.append(gate)
+    if finished:
+        n, tick = state.qubits, previous
+    else:
+        compiler = None
+        if operations is None:
+            from .qasm import _is_qasm3, _strip_qasm_comments, gate_reader
+            from .wid_register import _qasm2_width
 
-    target, tick = start, previous
-    remaining = len(gates) - previous
+            text = text.removeprefix("\ufeff")
+            if _is_qasm3(text):
+                from .qasm3 import vault_gates
+
+                compiler, stream = vault_gates(text, budget >> 20)
+            else:
+                text = _strip_qasm_comments(text)
+                n = _qasm2_width(text)
+                stream = gate_reader(text)()
+        else:
+            stream = operations()
+        for gate in stream:
+            _check((len(gates)+1)*384, budget)
+            gates.append(gate)
+        if compiler is not None:
+            n = compiler.n
+        tick = len(gates)
+
+    y_bits = y_width(n, y_bits)
+    suffix = work_suffix(n, y_bits)
+    if words is not None:
+        words = _bitstrings(words, n)
+    remaining = tick - previous
     if remaining < 0:
         raise ArithmeticError("Wid vault source ended before the paused position")
+    target = start
     if remaining:
         bits = AmplitudeClock.width
-        target = wid_clock.advance(bits, start, -remaining)
+        # The endpoint already contains one inverse factor of 3. Express
+        # the same endpoint in the gate clock's units once its length is known.
+        unit = AmplitudeClock.start(endpoint, budget).coordinate
+        target = unit * pow(3, 1-tick, 1 << bits) % (1 << bits)
         relative = (start * pow(target, -1, 1 << bits)) % (1 << bits)
         octave, side, distance = wid_clock.coordinates(bits, relative)
         if octave or side or distance != remaining:
             raise ArithmeticError("Wid clock did not reach the final circuit position")
-        tick += distance
         if progress:
             progress(tick)
         available = budget - 384*tick
-        groups = _connected_groups(gates) if 16 << n >= min(available, _ROW_BYTES) else ()
+        # The stream covers the entire request, including a paused prefix.
+        # Resolve fixed controls before building any joint wire groups.
+        output = basis_output(gates)
+        if output is not None:
+            rows = basis_rows(n, output, words, suffix)
+            record = _word_record(n, rows, requested=words is not None, y_bits=y_bits)
+            return VaultState(record, n, tick, target, y_bits)
+        if words is None and suffix is None and n >= NETWORK_QUBITS:
+            record = _jump_record(n, gates, limit, target, available)
+            if record is not None:
+                return VaultState(record, n, tick, target)
+        groups = _connected_groups(gates) if _wide(n, available) else ()
         if len(groups) > 1:
-            rows = _independent(n, groups, words, limit, available)
+            rows = _independent(n, groups, words, limit, available, suffix)
         else:
-            rows = _rows(n, state, gates, words, limit, available)
+            rows = _rows(n, state, gates, words, limit, available, suffix)
     elif state is not None:
-        rows = state.iter_amplitudes(words=words, limit=limit)
+        rows = state.iter_amplitudes(words=words, limit=limit, y_bits=y_bits)
+    elif suffix is not None:
+        rows = []
     else:
         zero = "0"*n
         rows = [(word, int(word == zero)) for word in (words or [zero])]
 
-    record = _word_record(n, list(rows), requested=words is not None)
-    return VaultState(record, n, tick, target)
+    record = _word_record(n, list(rows), requested=words is not None, y_bits=y_bits)
+    return VaultState(record, n, tick, target, y_bits)

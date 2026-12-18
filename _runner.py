@@ -7,7 +7,7 @@ from .quantum import (NetworkState, WidOracle, encode_run, jump_record, read_int
 from .quantum.wid_register import _SELECTED, _VAULT_RECORDS, _ranked_fields, _tag, _word_record
 from .quantum.wid_integer import INTEGER, vault_fields
 from .quantum.wid_network import fixed_words
-from .quantum.wid_step import y_width
+from .quantum.wid_step import Endpoint, y_width
 
 
 def _clock_readout(state, options):
@@ -188,20 +188,24 @@ def serve(pipe):
             try:
                 if len(request) == 6:
                     source, options, _, _, action, previous = request
-                    if not previous or live_key != (source, options):
-                        settings = options.copy()
-                        width = settings.pop("y_bits", None)
-                        live = WidOracle.submit(encode_run(source, **settings)).circuit_clock(y_bits=width)
-                        live_key = source, options
+                    settings = options.copy()
+                    width = settings.pop("y_bits", None)
+                    endpoint = source if isinstance(source, Endpoint) else None
+                    raw = endpoint.source if endpoint is not None else encode_run(source, **settings)
+                    if not previous or live_key != (raw, width):
+                        live = WidOracle.submit(raw).circuit_clock(y_bits=width)
+                        live_key = raw, width
                         previous = 0
                     if live is None or (previous and live.state.step != previous):
                         raise ValueError("The circuit clock was reset. Start from the input again.")
                     if action == "vault":
-                        state = live.vault(on_address=lambda _: pipe.send(("vault_address", None)),
-                                           progress=lambda tick: pipe.send(("vault", tick)))
+                        state = live.vault(endpoint=endpoint,
+                                           progress=lambda tick: pipe.send(("vault_tick", tick)))
                         pipe.send(("vault_result", (state.register, state.amplitude_coordinate, state.step)))
                         live = live_key = None
                         continue
+                    if action != "step":
+                        raise ValueError("Unknown circuit clock action")
                     try:
                         state = live.step()
                     except StopIteration:

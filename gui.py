@@ -12,9 +12,10 @@ if __name__ in ("__main__", "__mp_main__") and not __package__:
 try:
     from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
     from ._runner import serve, vault_readout
-    from .quantum import (WID_LEADERS, NetworkState, WidResult, phase_oracle, read_integer,
-                          read_run, read_slots, select_amplitudes)
+    from .quantum import (WID_LEADERS, NetworkState, WidJumpUnavailable, WidResult, encode_run, phase_oracle,
+                          read_integer, read_run, read_slots, read_vault, select_amplitudes)
     from .quantum.wid_precision import wide
+    from .quantum.wid_step import Endpoint
 except ImportError as exc:
     raise SystemExit(f"{exc}\nInstall the GUI dependencies with python -m pip install './Wid[gui]'") from exc
 
@@ -231,7 +232,6 @@ class CircuitWindow(W.QMainWindow):
         self.job = None
         self.worker = None
         self.last_run = None
-        self.last_vault = None
         self.timer = C.QTimer(self, interval=10)
         self.timer.timeout.connect(self.poll)
         self.elapsed = C.QElapsedTimer()
@@ -253,7 +253,7 @@ class CircuitWindow(W.QMainWindow):
         self.step_button.setToolTip("Advance one OpenQASM operation and inspect its state (F10).")
         header.addWidget(self.step_button)
         self.vault_button = button("Wid vault", lambda: self.toggle_run(clock_action="vault"), "Shift+F10")
-        self.vault_button.setToolTip("Jump to the end and save the final amplitudes (Shift+F10).")
+        self.vault_button.setToolTip("Advance the Wid clock to the final amplitude slots (Shift+F10).")
         header.addWidget(self.vault_button)
         self.jump_button = button("Jump", lambda: self.toggle_run(jump=True), "Ctrl+J")
         self.jump_button.setToolTip("Read amplitudes without sampling. Wide grids use fixed output positions (Ctrl+J).")
@@ -465,9 +465,7 @@ class CircuitWindow(W.QMainWindow):
     def enable_clock(self):
         prefix = self.editor.document().firstBlock().text().lstrip()[:10].lower()
         self.step_button.setEnabled(not prefix.startswith("0x"))
-        self.vault_button.setEnabled(not prefix.startswith("0x") or
-                                     prefix in ("0x57494404", "0x5749440c", "0x5749440e", "0x5749440f",
-                                                "0x57494410"))
+        self.vault_button.setEnabled(True)
 
     def reset(self):
         self.manual_step = 0
@@ -558,7 +556,6 @@ class CircuitWindow(W.QMainWindow):
         self.reset()
         mode = self.mode.currentIndex()
         if mode == 3 and not clock_action:
-            # All final-read buttons use the same conditioned ranking.
             clock_action, jump = "vault", False
         options = dict(top=self.top.value(), top_only=jump or bool(clock_action) or mode == 1,
                        bitstrings=self.words.text() if mode == 2 else None)
@@ -569,39 +566,29 @@ class CircuitWindow(W.QMainWindow):
         self.job = self.editor.toPlainText(), options, jump, jump and self.trace.isChecked()
         source = self.job[0]
         saved = source.lstrip()[:2].lower() == "0x"
-        if clock_action == "vault" or (jump and saved):
-            raw = None
-            cached = self.last_vault
-            if saved:
-                try:
-                    raw = int(source, 16)
-                except ValueError:
-                    self.finish("Invalid integer", "Expected a hexadecimal Wid integer.")
-                    return
-            elif (cached is not None and source == cached[0]
-                  and (options["bitstrings"], options.get("y_bits")) == cached[1]
-                  and (options["bitstrings"] or options["top"] <= cached[2])):
-                raw = cached[3]
-            if raw:
-                try:
-                    words = options["bitstrings"]
-                    stored = vault_readout(raw, options["top"], automatic=not saved and not words,
+        if saved and (clock_action == "vault" or jump):
+            try:
+                raw = int(source, 16)
+                if clock_action == "vault":
+                    # A submitted request uses the live clock. Only pasted
+                    # output integers take the direct readout path.
+                    from .quantum.wid_register import _START, _tag
+                    if _tag(raw) != _START:
+                        state = read_vault(raw, limit=options["top"], words=options["bitstrings"],
                                            y_bits=options.get("y_bits"))
+                        self.show_clock(raw, state.register, True, state.amplitude_coordinate, state.step)
+                        return
+                else:
+                    stored = vault_readout(raw, options["top"], y_bits=options.get("y_bits"))
                     if stored is not None:
                         record, coordinate, tick = stored
-                        if not saved:
-                            coordinate, tick = cached[4:]
-                        elif words:
-                            record = select_amplitudes(raw, words)
+                        if options["bitstrings"]:
+                            record = select_amplitudes(raw, options["bitstrings"])
                         self.show_clock(raw, record, True, coordinate, tick)
                         return
-                except ValueError as exc:
-                    self.finish("Invalid integer", str(exc))
-                    return
-        if saved and clock_action == "vault":
-            # Explicit word queries can refer to positions outside the top 16.
-            self.job = source, options, True, False
-            clock_action = None
+            except (ValueError, WidJumpUnavailable) as exc:
+                self.finish("Invalid integer", str(exc))
+                return
         if clock_action:
             self.job += (clock_action, previous)
         if self.last_run is not None and self.job == self.last_run[0]:
@@ -614,11 +601,28 @@ class CircuitWindow(W.QMainWindow):
             self.complete("Replayed last result")
             return
         self.elapsed.start()
+        request = self.job
+        if clock_action == "vault":
+            # Issue the real Wid pulse before even starting a worker. The worker
+            # receives its result, so it cannot issue a second pulse for Vault.
+            try:
+                if not saved:
+                    raw = encode_run(source, top=options["top"], top_only=True,
+                                     bitstrings=options["bitstrings"])
+                endpoint = Endpoint.seek(raw)
+            except (ArithmeticError, ValueError) as exc:
+                self.finish("Could not advance the Wid clock", str(exc))
+                return
+            request = (endpoint, *self.job[1:])
+            self.address = endpoint.register
+            self.copy_address.setEnabled(True)
+            self.address_label.setText(f"Wid endpoint  ·  low 64 bits  0x{self.address & ((1<<64)-1):016x}")
+            self.seek_ms = self.elapsed.elapsed()
         try:
             if self.worker is None or not self.worker.is_alive():
                 self.stop_worker()
                 self.start_worker()
-            self.pipe.send(self.job)
+            self.pipe.send(request)
         except OSError as exc:
             self.stop_worker()
             self.finish("Could not start", str(exc))
@@ -632,7 +636,8 @@ class CircuitWindow(W.QMainWindow):
         self.jump_button.setEnabled(False)
         self.run_button.setChecked(True)
         self.run_button.setText("Stop")
-        self.summary.setText("Wid vault  ·  Seeking endpoint…" if clock_action == "vault" else
+        self.summary.setText(f"Wid vault  ·  Endpoint reached in {self.seek_ms} ms  ·  Resolving slots…"
+                             if clock_action == "vault" else
                              "Advancing the circuit clock…" if clock_action else
                              "Reading oracle inputs…" if jump else "Evaluating circuit…")
         self.timer.start()
@@ -685,19 +690,13 @@ class CircuitWindow(W.QMainWindow):
                 return
             if kind == "address":
                 self.show_address(value)
-            elif kind == "vault_address":
-                self.summary.setText("Wid vault  ·  Endpoint reached")
-                self.activity.setText("Reading circuit operations…")
-                self.activity.show()
-            elif kind == "vault":
+            elif kind == "vault_tick":
                 self.activity.setText(f"Wid vault  ·  Clock at gate {value:,}  ·  Resolving output slots…")
                 self.activity.show()
             elif kind == "vault_result":
                 record, coordinate, tick = value
-                options = self.job[1]
-                selection = options["bitstrings"], options.get("y_bits")
-                self.last_vault = self.job[0], selection, options["top"], record, coordinate, tick
                 self.show_clock(record, record, True, coordinate, tick)
+                self.status.setText(f"Wid vault  ·  Endpoint {self.seek_ms} ms  ·  Results {self.elapsed.elapsed()} ms")
                 return
             elif kind == "manual":
                 self.show_clock(*value)

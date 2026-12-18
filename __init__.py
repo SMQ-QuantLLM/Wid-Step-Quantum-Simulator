@@ -6,7 +6,7 @@ from .oracle import JumpUnavailable, Record, Request, Wid, read_record
 
 __all__ = [
     "Wid", "Positions", "Request", "Record", "JumpUnavailable", "read_record",
-    "address", "advance", "coordinates", "orbit", "wid_jump", "jump", "rank_y",
+    "address", "advance", "coordinates", "orbit", "wid_jump", "jump", "rank_y", "vault",
 ]
 
 
@@ -22,3 +22,10 @@ def rank_y(circuit, **options):
     from .quantum import rank_y as circuit_rank_y
 
     return circuit_rank_y(circuit, **options)
+
+
+def vault(circuit, **options):
+    """Advance a circuit to its final Wid step or open a saved result."""
+    from .quantum import vault as circuit_vault
+
+    return circuit_vault(circuit, **options)

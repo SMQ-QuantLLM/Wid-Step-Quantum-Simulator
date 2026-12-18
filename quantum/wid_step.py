@@ -1,8 +1,10 @@
 """Clocked transfers between signed integer dependency slots."""
 
+from dataclasses import dataclass
 from itertools import groupby, islice
 from operator import index, itemgetter
 
+from .. import clock as wid_clock
 from ..clock import advance, step_fields
 from .wid_jump import WID_LEADERS, _check, _coupled_inverse, _step_transitions, mpz
 
@@ -16,6 +18,39 @@ def _seed(source):
     # Keep the odd unit so the clock has period 2**62 even for a request
     # ending in a long string of zero bytes.
     return (source >> ((source & -source).bit_length() - 1)) & _MASK
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """A submitted Wid integer at tick -1, before any QASM is opened.
+
+    Only the moved integer and its original width cross the worker boundary.
+    Both the operation stream and the gate clock come from this position.
+    """
+
+    register: int
+    width: int
+
+    @classmethod
+    def seek(cls, source):
+        width = (source.bit_length()+7) & ~7
+        moved = wid_clock.wid_jump(source, width=width)
+        if (3*moved) & ((1 << width)-1) != source:
+            raise ArithmeticError("Wid clock did not reach the request endpoint")
+        return cls(moved, width)
+
+    @property
+    def source(self):
+        return (3*self.register) & ((1 << self.width)-1)
+
+    def span(self, start, previous, length):
+        """Select the remaining transfer by its displacement on the gate clock."""
+        target = _seed(self.register) * pow(3, 1-length, 1 << _BITS) & _MASK
+        relative = start * pow(target, -1, 1 << _BITS) & _MASK
+        octave, side, distance = wid_clock.coordinates(_BITS, relative)
+        if octave or side or previous + distance != length:
+            raise ArithmeticError("Wid clock did not reach the final circuit position")
+        return target, distance
 
 
 def instructions(operations, clock, *, issue=False):

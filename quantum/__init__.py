@@ -8,6 +8,7 @@ from .wid_network import NetworkState
 from .wid_slots import FromSlot, SlotSnapshot, read_slots
 from .wid_jump import WID_LEADERS, WidJumpUnavailable, WidWorkspaceExceeded
 from .wid_step import y_width
+from .wid_readout import read_vault
 from .wid_register import (
     WidOracle, WidResult, WidSnapshot, encode_run, execute_run, iter_amplitudes,
     iter_shots, jump, jump_record, read_integer, read_position, read_run, read_top, select_amplitudes,
@@ -18,8 +19,30 @@ __all__ = [
     "WidJumpUnavailable", "WidWorkspaceExceeded", "WidOracle", "WidResult", "WidSnapshot",
     "encode_run", "execute_run", "iter_amplitudes",
     "iter_shots", "jump", "jump_record", "phase_oracle", "rank_y", "read_integer", "read_position", "read_run",
-    "read_slots", "read_top", "run", "select_amplitudes",
+    "read_slots", "read_top", "read_vault", "run", "select_amplitudes", "vault",
 ]
+
+
+def vault(circuit, *, top=None, bitstrings=None, y_bits=None, workspace_mib=None,
+          progress=None, on_address=None):
+    """Take a circuit, request integer or live clock to its final Wid step."""
+    from .wid_register import _START, _request, _tag
+
+    if isinstance(circuit, CircuitClock):
+        if any(opt is not None for opt in (top, bitstrings, y_bits, workspace_mib)):
+            raise ValueError("Set output and workspace options when opening the clock.")
+        return circuit.vault(progress=progress, on_address=on_address)
+    if isinstance(circuit, str):
+        circuit = encode_run(circuit, top=WID_LEADERS if top is None else top,
+                             top_only=True, bitstrings=bitstrings)
+    elif _tag(index(circuit)) != _START:
+        return read_vault(circuit, limit=top, words=bitstrings, y_bits=y_bits)
+    elif top is not None or bitstrings is not None:
+        text, _, _, count, _, words = _request(circuit, with_words=True)
+        circuit = encode_run(text, top=count if top is None else top, top_only=True,
+                             bitstrings=words if bitstrings is None else bitstrings)
+    clock = WidOracle.submit(circuit).circuit_clock(workspace_mib=workspace_mib, y_bits=y_bits)
+    return clock.vault(progress=progress, on_address=on_address)
 
 
 def rank_y(circuit, *, y_bits="auto", top=WID_LEADERS, workspace_mib=None):

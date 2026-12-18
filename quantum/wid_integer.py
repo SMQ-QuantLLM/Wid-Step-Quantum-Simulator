@@ -85,9 +85,17 @@ class VaultState:
 
     def read(self, *, words=None, limit=None):
         """Read all saved slots by default, including long explicit selections."""
-        from .wid_register import jump
+        from .wid_register import _stored_words, read_top
 
-        return jump(self.register, top=limit if words is None else None, bitstrings=words)
+        if words is None:
+            return read_top(self.register, limit=limit)
+        values = _stored_words(read_top(self.register, limit=None), words)
+        if limit is not None:
+            limit = index(limit)
+            if limit < 1:
+                raise ValueError("Top states must be positive")
+            return dict(list(values.items())[:limit])
+        return values
 
     def iter_amplitudes(self, **options):
         yield from self.read(**options).items()
@@ -606,8 +614,30 @@ class CircuitClock:
     def finished(self):
         return self._total is not None and self._state.step == self._total
 
-    def step(self, count=1):
-        """Hold on zero. StopIteration means there is no next operation."""
+    def step(self, count=1, *, progress=None, on_address=None, endpoint=None):
+        """Hold on zero, advance a count, or resolve the terminal step on None."""
+        if count is None:
+            if isinstance(self._state, VaultState):
+                return self._state
+            from .wid_step import Endpoint
+            from .wid_vault import vault
+
+            if endpoint is None:
+                endpoint = Endpoint.seek(self._source)
+            elif endpoint.source != self._source:
+                raise ValueError("The endpoint belongs to a different circuit request")
+            if on_address is not None:
+                on_address(endpoint.register)
+            # Commit only once the terminal transfer has produced its slots.
+            result = vault(self._qubits, self._state, self.coordinate, self._operations,
+                           endpoint, self._budget, progress, finished=self.finished,
+                           y_bits=self._y_bits)
+            self._state, self._total = result, result.step
+            self._positions.close()
+            self._operations = self._source = None
+            return result
+        if endpoint is not None or progress is not None or on_address is not None:
+            raise ValueError("Endpoint options require step(None)")
         count = index(count)
         if count < 0:
             raise ValueError("Expected a nonnegative circuit step count")
@@ -616,18 +646,9 @@ class CircuitClock:
             self._state = IntegerState(_export(next(self._positions), self._source))
         return self.state
 
-    def vault(self, *, progress=None, on_address=None):
-        """Seek once and keep only the requested result slots."""
-        from .wid_vault import vault
-
-        if not isinstance(self._state, VaultState):
-            self._state = vault(self._qubits, self._state, self.coordinate, self._operations,
-                                self._source, self._budget, progress, finished=self.finished,
-                                on_address=on_address, y_bits=self._y_bits)
-            self._total = self.state.step
-            self._positions.close()
-            self._operations = self._source = None
-        return self.state
+    def vault(self, *, progress=None, on_address=None, endpoint=None):
+        """Advance from the current Wid step to the final amplitude slots."""
+        return self.step(None, progress=progress, on_address=on_address, endpoint=endpoint)
 
 
 def integer_oracle(n, operations, source, budget, *, on_position=None, progress=None, trace=True,
